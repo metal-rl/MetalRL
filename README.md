@@ -2,18 +2,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/_static/metalrl-logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/_static/metalrl-logo-light.svg">
-    <img alt="MetalRL" src="docs/_static/metalrl-logo-light.svg" width="340">
+    <img alt="MetalRL" src="docs/_static/metalrl-logo-light.svg" width="320">
   </picture>
 </p>
 
 <h3 align="center">Native Apple Silicon Full-Parameter RLVR Training Framework — built on MLX & Metal 4</h3>
 
 <p align="center">
-  <a href="https://github.com/metal-rl/MetalRL/stargazers"><img src="https://img.shields.io/github/stars/metal-rl/MetalRL?style=flat&color=2563EB" alt="GitHub Stars"></a>
-  <a href="https://github.com/metal-rl/MetalRL/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-0891B2" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/Apple_Silicon-MLX_%2B_Metal_4-0F172A?logo=apple&logoColor=white" alt="Apple Silicon MLX + Metal 4">
-  <img src="https://img.shields.io/badge/Python-3.11--3.13-3B82F6" alt="Python 3.11-3.13">
-  <img src="https://img.shields.io/badge/Status-v0.1.0_Pre--Alpha-14B8A6" alt="v0.1.0 Pre-Alpha">
+  <a href="https://github.com/metal-rl/MetalRL/stargazers"><img src="https://img.shields.io/github/stars/metal-rl/MetalRL?style=flat&color=1D1D1F&labelColor=52525B" alt="GitHub Stars"></a>
+  <a href="https://github.com/metal-rl/MetalRL/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-1D1D1F?labelColor=52525B" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/Apple_Silicon-MLX_%2B_Metal_4-1D1D1F?logo=apple&logoColor=white&labelColor=52525B" alt="Apple Silicon MLX + Metal 4">
+  <img src="https://img.shields.io/badge/Python-3.11--3.13-1D1D1F?labelColor=52525B" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/Status-v0.1.0_Pre--Alpha-1D1D1F?labelColor=52525B" alt="v0.1.0 Pre-Alpha">
 </p>
 
 > **Building in Public (v0.1.0 Pre-Alpha)**
