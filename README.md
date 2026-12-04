@@ -16,6 +16,10 @@
   <img src="https://img.shields.io/badge/Status-v0.1.0_Pre--Alpha-1D1D1F?labelColor=52525B" alt="v0.1.0 Pre-Alpha">
 </p>
 
+<p align="center">
+  <b>English</b> | <a href="README_zh.md">简体中文</a>
+</p>
+
 > **Building in Public (v0.1.0 Pre-Alpha)**
 > Core framework, 8-bit Hybrid Muon/AdamW optimizer, Zero-VRAM PLE mmap offload, and Qwen4-35B-A3B-E20B full-parameter RLVR wiring are live. M5 Ultra throughput benchmarks, reward curves, and custom Metal 4 kernels are being published iteratively in public.
 
