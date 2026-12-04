@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 382 104" fill="none">
+  <defs>
+    <linearGradient id="m-left-l" x1="19" y1="95" x2="85" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="m-right-l" x1="101" y1="27" x2="35" y2="93" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="50%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="rl-grad-l" x1="275" y1="20" x2="375" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(-8, -9)">
+    <path d="M 19 88.5 C 19 92.1 21.9 95 25.5 95 C 29.1 95 32 92.1 32 88.5 V 36.5 L 53.0 52.8 C 56.4 55.4 61.2 55.3 64.4 52.5 L 74.4 43.8 L 77.9 47.8 C 78.8 48.8 80.4 48.4 80.8 47.1 L 85.0 31.8 C 85.4 30.5 84.2 29.3 82.9 29.6 L 67.4 33.1 C 66.1 33.4 65.6 35.0 66.5 36.0 L 69.8 39.8 L 58.6 49.4 L 34.4 30.6 C 28.2 25.8 19.0 30.2 19.0 38.0 Z" fill="url(#m-left-l)"/>
+    <g transform="rotate(180 60 61)">
+      <path d="M 19 88.5 C 19 92.1 21.9 95 25.5 95 C 29.1 95 32 92.1 32 88.5 V 36.5 L 53.0 52.8 C 56.4 55.4 61.2 55.3 64.4 52.5 L 74.4 43.8 L 77.9 47.8 C 78.8 48.8 80.4 48.4 80.8 47.1 L 85.0 31.8 C 85.4 30.5 84.2 29.3 82.9 29.6 L 67.4 33.1 C 66.1 33.4 65.6 35.0 66.5 36.0 L 69.8 39.8 L 58.6 49.4 L 34.4 30.6 C 28.2 25.8 19.0 30.2 19.0 38.0 Z" fill="url(#m-right-l)"/>
+    </g>
+  </g>
+  <text x="110" y="73"
+        font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Inter, Segoe UI, Helvetica Neue, Arial, sans-serif"
+        font-size="64" font-weight="800" letter-spacing="-2.2" fill="#0F172A">Metal<tspan fill="url(#rl-grad-l)">RL</tspan></text>
+</svg>
