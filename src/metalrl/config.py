@@ -26,6 +26,7 @@ class OptimizerConfig:
     weight_decay: float = 0.0
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
+    grad_clip_norm: float | None = 1.0
     master_dtype: Literal["fp16", "bf16", "fp32"] = "fp16"
     state_bits: Literal[8, 16, 32] = 8
     stochastic_rounding: bool = True
@@ -46,6 +47,7 @@ class TrainConfig:
 
     model_path: str = ""
     loss_type: Literal["grpo", "dr_grpo", "dapo"] = "dapo"
+    loss_reduction: Literal["sequence", "token"] = "token"
     kl_beta: float = 0.0
     clip_low: float = 0.2
     clip_high: float = 0.28
@@ -56,6 +58,9 @@ class TrainConfig:
     gradient_checkpointing: bool = True
     num_steps: int = 100
     verifier_workers: int = 8
+    checkpoint_dir: str | None = None
+    checkpoint_every: int = 0
+    log_jsonl: str | None = None
     rollout: RolloutConfig = field(default_factory=RolloutConfig)
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     distributed: DistributedConfig = field(default_factory=DistributedConfig)

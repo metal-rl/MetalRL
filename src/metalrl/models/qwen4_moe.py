@@ -1,11 +1,13 @@
 """Qwen4-35B-A3B (GDN + QSA + 256-expert MoE + PLE) adapter for MetalRL.
 
-Supports zero-VRAM BF16 mmap offload of the ~41 GB sharded N-gram PLE table so full-parameter
-35B-A3B RLVR fits cleanly inside a 256 GB Apple Silicon host.
+Supports zero-VRAM BF16 mmap offload of the ~41 GB sharded N-gram PLE table, batched group
+rollout, O(chunk * V) decoupled head backward, and layer-wise gradient checkpointing so
+full-parameter 35B-A3B RLVR fits cleanly inside a 256 GB Apple Silicon host.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import mmap
 import struct
@@ -22,7 +24,7 @@ from mlx.utils import tree_map
 
 from metalrl.config import RolloutConfig, TrainConfig
 from metalrl.distributed import DistContext
-from metalrl.loss import chunked_logprobs, rlvr_policy_loss
+from metalrl.loss import chunked_rlvr_head_backward
 from metalrl.models.unlimited_svg import _sample_with_logprob
 from metalrl.optim import HybridMuonAdamW
 from metalrl.rollout import RolloutEngine
@@ -102,6 +104,7 @@ def _ensure_qwen4_remapping() -> None:
 
     orig_v_from_dict = q4_cfg.VisionConfig.from_dict
     if not getattr(orig_v_from_dict, "_metalrl_patched", False):
+
         def _patched_v_from_dict(cls, params: dict[str, Any]):
             patched = dict(params)
             if patched.get("model_type") == "qwen4_moe_vision":
@@ -113,6 +116,7 @@ def _ensure_qwen4_remapping() -> None:
 
     orig_from_dict = q4_cfg.ModelConfig.from_dict
     if not getattr(orig_from_dict, "_metalrl_patched", False):
+
         def _patched_from_dict(cls, params: dict[str, Any]):
             patched = dict(params)
             if patched.get("model_type") == "qwen4_moe":
@@ -187,8 +191,6 @@ def load_qwen4_35b(
     if offload_ngram and (resolved / "model.safetensors.index.json").exists():
         model_cfg = q4_pkg.ModelConfig.from_dict(config)
         model = q4_pkg.Model(model_cfg)
-        # Replace ShardedEmbedding with zero-VRAM mmap reader before loading weights.
-        text_cfg = model_cfg.text_config
         for layer_idx, layer in enumerate(model.language_model.model.layers):
             ple = getattr(layer, "ple", None)
             if ple is not None and hasattr(ple, "ple_embedding"):
@@ -205,7 +207,6 @@ def load_qwen4_35b(
                     num_shards=num_shards,
                     dims=dims,
                 )
-        del text_cfg
         _load_weights_without_ngram(resolved, model)
     else:
         model = load_model(resolved)
@@ -247,13 +248,48 @@ def load_qwen4_35b(
     return model, tokenizer, config
 
 
-class Qwen4TextRolloutEngine(RolloutEngine):
-    """Colocated UMA rollout engine for Qwen4-35B-A3B."""
+def format_qwen4_prompt(
+    tokenizer: Any,
+    user_text: str,
+    *,
+    enable_thinking: bool = False,
+) -> tuple[str, list[int]]:
+    """Format a user prompt with Qwen4 chat template and return `(text, token_ids)`."""
+    messages = [{"role": "user", "content": user_text}]
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            rendered = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
+            )
+        except TypeError:
+            rendered = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+        if not enable_thinking and "<think>" not in rendered and "</think>" not in rendered:
+            rendered = rendered + "<think>\n</think>\n"
+        token_ids = tokenizer.encode(rendered, add_special_tokens=False)
+        return rendered, token_ids
+    return user_text, tokenizer.encode(user_text)
 
-    def __init__(self, model: Any, tokenizer: Any, stop_strings: tuple[str, ...] = ()) -> None:
+
+class Qwen4TextRolloutEngine(RolloutEngine):
+    """Colocated UMA rollout engine for Qwen4-35B-A3B supporting batched group decoding."""
+
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any,
+        stop_strings: tuple[str, ...] = (),
+        *,
+        batched: bool = True,
+    ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.stop_strings = tuple(s.lower() for s in stop_strings)
+        self.batched = batched
         eos = getattr(tokenizer, "eos_token_id", 248044)
         self.eos_token_ids = {eos} if isinstance(eos, int) else set(eos or [248044])
 
@@ -265,20 +301,22 @@ class Qwen4TextRolloutEngine(RolloutEngine):
         from mlx_vlm.models.cache import make_prompt_cache
 
         lm = self.model.language_model
+        lm.eval()
         trajectories: list[Trajectory] = []
         g = config.group_size
 
         for prompt in prompts:
             prompt_ids = mx.array([prompt.prompt_tokens], dtype=mx.int32)
-            for _ in range(g):
+            if self.batched and g > 1:
+                batched_ids = mx.repeat(prompt_ids, g, axis=0)
                 cache = lm.make_cache() if hasattr(lm, "make_cache") else make_prompt_cache(lm)
-                out = lm(prompt_ids, cache=cache)
+                out = lm(batched_ids, cache=cache)
                 next_logits = out.logits[:, -1, :]
 
-                comp_tokens: list[int] = []
-                comp_lps: list[float] = []
-                finished = False
-                recent_text = ""
+                comp_tokens: list[list[int]] = [[] for _ in range(g)]
+                comp_lps: list[list[float]] = [[] for _ in range(g)]
+                finished = [False] * g
+                recent_text = [""] * g
 
                 for _ in range(config.max_new_tokens):
                     tokens, lps = _sample_with_logprob(
@@ -287,35 +325,93 @@ class Qwen4TextRolloutEngine(RolloutEngine):
                         top_p=config.top_p,
                     )
                     mx.eval(tokens, lps)
-                    tid = int(tokens[0].item())
-                    comp_tokens.append(tid)
-                    comp_lps.append(float(lps[0].item()))
+                    tok_list = tokens.tolist()
+                    lp_list = lps.tolist()
 
-                    if tid in self.eos_token_ids:
-                        finished = True
+                    all_done = True
+                    for i in range(g):
+                        if finished[i]:
+                            continue
+                        tid = int(tok_list[i])
+                        comp_tokens[i].append(tid)
+                        comp_lps[i].append(float(lp_list[i]))
+                        if tid in self.eos_token_ids:
+                            finished[i] = True
+                            continue
+                        if self.stop_strings:
+                            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
+                            recent_text[i] = (recent_text[i] + piece)[-32:].lower()
+                            if any(s in recent_text[i] for s in self.stop_strings):
+                                finished[i] = True
+                                continue
+                        all_done = False
+
+                    if all_done:
                         break
-                    if self.stop_strings:
-                        piece = self.tokenizer.decode([tid], skip_special_tokens=False)
-                        recent_text = (recent_text + piece)[-24:].lower()
-                        if any(s in recent_text for s in self.stop_strings):
-                            finished = True
-                            break
 
                     out = lm(tokens[:, None], cache=cache)
                     next_logits = out.logits[:, -1, :]
 
-                del cache
-                text = self.tokenizer.decode(comp_tokens, skip_special_tokens=True)
-                trajectories.append(
-                    Trajectory(
-                        prompt_id=prompt.prompt_id,
-                        prompt_tokens=prompt.prompt_tokens,
-                        completion_tokens=comp_tokens,
-                        completion_text=text,
-                        old_logprobs=comp_lps,
-                        finished=finished,
+                del cache, out, next_logits
+                for i in range(g):
+                    text = self.tokenizer.decode(comp_tokens[i], skip_special_tokens=True)
+                    trajectories.append(
+                        Trajectory(
+                            prompt_id=prompt.prompt_id,
+                            prompt_tokens=prompt.prompt_tokens,
+                            completion_tokens=comp_tokens[i],
+                            completion_text=text,
+                            old_logprobs=comp_lps[i],
+                            finished=finished[i],
+                        )
                     )
-                )
+            else:
+                for _ in range(g):
+                    cache = lm.make_cache() if hasattr(lm, "make_cache") else make_prompt_cache(lm)
+                    out = lm(prompt_ids, cache=cache)
+                    next_logits = out.logits[:, -1, :]
+
+                    comp_tokens_s: list[int] = []
+                    comp_lps_s: list[float] = []
+                    finished_s = False
+                    recent_text_s = ""
+
+                    for _ in range(config.max_new_tokens):
+                        tokens, lps = _sample_with_logprob(
+                            next_logits,
+                            temperature=config.temperature,
+                            top_p=config.top_p,
+                        )
+                        mx.eval(tokens, lps)
+                        tid = int(tokens[0].item())
+                        comp_tokens_s.append(tid)
+                        comp_lps_s.append(float(lps[0].item()))
+
+                        if tid in self.eos_token_ids:
+                            finished_s = True
+                            break
+                        if self.stop_strings:
+                            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
+                            recent_text_s = (recent_text_s + piece)[-32:].lower()
+                            if any(s in recent_text_s for s in self.stop_strings):
+                                finished_s = True
+                                break
+
+                        out = lm(tokens[:, None], cache=cache)
+                        next_logits = out.logits[:, -1, :]
+
+                    del cache, out, next_logits
+                    text = self.tokenizer.decode(comp_tokens_s, skip_special_tokens=True)
+                    trajectories.append(
+                        Trajectory(
+                            prompt_id=prompt.prompt_id,
+                            prompt_tokens=prompt.prompt_tokens,
+                            completion_tokens=comp_tokens_s,
+                            completion_text=text,
+                            old_logprobs=comp_lps_s,
+                            finished=finished_s,
+                        )
+                    )
 
         return trajectories
 
@@ -381,101 +477,201 @@ def _differentiable_qwen4(lm: nn.Module) -> Iterator[None]:
             setattr(mod, attr, orig)
 
 
+def _forward_qwen4_backbone(
+    lang_model: nn.Module,
+    full_ids: mx.array,
+    *,
+    gradient_checkpointing: bool,
+) -> mx.array:
+    """Run Qwen4 backbone with optional per-layer `mx.checkpoint`."""
+    if not gradient_checkpointing:
+        fwd_cache = lang_model.make_cache() if hasattr(lang_model, "make_cache") else None
+        return lang_model.model(full_ids[None, :], cache=fwd_cache)
+
+    import mlx_vlm.models.qwen4_exp.language as q4_lang
+
+    inner = lang_model.model
+    inputs = full_ids[None, :]
+    hidden_states = inner.embed_tokens(inputs)
+    hidden_states = mx.tile(hidden_states, (1, 1, inner.args.hc_count))
+    caches = (
+        lang_model.make_cache()
+        if hasattr(lang_model, "make_cache")
+        else [None] * len(inner.layers)
+    )
+    fa_mask = q4_lang._create_qwen4_exp_attention_mask(hidden_states, caches[inner.fa_idx])
+    ssm_mask = q4_lang._create_qwen3_5_ssm_mask(hidden_states, caches[inner.ssm_idx])
+
+    for layer in inner.layers:
+        layer_mask = ssm_mask if layer.is_linear else fa_mask
+
+        def _run_layer(
+            h_in: mx.array,
+            ids_in: mx.array,
+            _layer: nn.Module = layer,
+            _mask: Any = layer_mask,
+        ) -> mx.array:
+            fresh_cache = (
+                q4_lang.ArraysCache(size=4 if "ple" in _layer else 2)
+                if _layer.is_linear
+                else q4_lang.QSAKVCache()
+            )
+            return _layer(
+                h_in, mx.stop_gradient(ids_in), mask=_mask, cache=fresh_cache, position_ids=None
+            )
+
+        hidden_states = mx.checkpoint(_run_layer)(hidden_states, inputs)
+
+    return inner.hyper_connection_mixer(hidden_states)
+
+
 class Qwen4FullParamLearner(Learner):
-    """Full-parameter RLVR learner for Qwen4-35B-A3B using 8-bit HybridMuonAdamW."""
+    """Full-parameter RLVR learner for Qwen4-35B-A3B with O(C*V) head backward & 8-bit Muon."""
 
     def __init__(self, model: Any, optimizer: HybridMuonAdamW) -> None:
         self.model = model
         self.optimizer = optimizer
 
     def update(self, batch: RolloutBatch, config: TrainConfig, dist: DistContext) -> float:
-        lm = self.model.language_model
+        loss, _ = self.update_with_metrics(batch, config, dist)
+        return loss
 
-        def _micro_loss(
+    def update_with_metrics(
+        self,
+        batch: RolloutBatch,
+        config: TrainConfig,
+        dist: DistContext,
+    ) -> tuple[float, dict[str, float]]:
+        lm = self.model.language_model
+        active_trajs = [
+            t for t in batch.trajectories if t.completion_tokens and abs(t.advantage) >= 1e-8
+        ]
+        if not active_trajs:
+            return 0.0, {"active_trajs": 0.0, "grad_norm": 0.0}
+
+        total_active_tokens = sum(len(t.completion_tokens) for t in active_trajs)
+        tied = bool(lm.args.tie_word_embeddings)
+        head_weight = lm.model.embed_tokens.weight if tied else lm.lm_head.weight
+        head_trainable = (
+            "embed_tokens" in lm.model.trainable_parameters()
+            if tied
+            else "lm_head" in lm.trainable_parameters()
+        )
+
+        def _backbone_proxy_loss(
             lang_model: nn.Module,
             full_ids: mx.array,
             prompt_len: int,
-            comp_ids: mx.array,
-            old_lps: mx.array,
-            advantage: float,
+            comp_len: int,
+            grad_h: mx.array,
         ) -> mx.array:
-            comp_len = comp_ids.shape[0]
-            fwd_cache = lang_model.make_cache() if hasattr(lang_model, "make_cache") else None
-            hidden = lang_model.model(full_ids[None, :], cache=fwd_cache)
+            hidden = _forward_qwen4_backbone(
+                lang_model,
+                full_ids,
+                gradient_checkpointing=config.gradient_checkpointing,
+            )
             comp_hidden = hidden[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
-            head_weight = (
-                lang_model.model.embed_tokens.weight
-                if lang_model.args.tie_word_embeddings
-                else lang_model.lm_head.weight
-            )
-            new_lps = chunked_logprobs(
-                comp_hidden,
-                head_weight,
-                comp_ids,
-                chunk_size=config.logprob_chunk_size,
-            )
-            adv = mx.full((comp_len,), advantage, dtype=mx.float32)
-            mask = mx.ones((comp_len,), dtype=mx.float32)
-            return rlvr_policy_loss(
-                new_lps,
-                old_lps,
-                adv,
-                mask,
-                clip_low=config.clip_low,
-                clip_high=config.clip_high,
-                tis_max_ratio=config.tis_max_ratio,
-                kl_beta=config.kl_beta,
+            return mx.sum(
+                comp_hidden.astype(mx.float32) * mx.stop_gradient(grad_h.astype(mx.float32))
             )
 
-        loss_and_grad = nn.value_and_grad(lm, _micro_loss)
+        backbone_vg = nn.value_and_grad(lm, _backbone_proxy_loss)
+
         acc_grads: Any = None
+        acc_head_grad: mx.array | None = None
         total_loss = 0.0
-        active_count = 0
+        sum_clip = 0.0
+        sum_tis = 0.0
+        sum_ratio = 0.0
+        sum_kl = 0.0
+        max_ratio = 0.0
 
         with _differentiable_qwen4(lm):
-            for traj in batch.trajectories:
-                if not traj.completion_tokens or abs(traj.advantage) < 1e-8:
-                    continue
-
+            for traj in active_trajs:
                 prompt_len = len(traj.prompt_tokens)
+                comp_len = len(traj.completion_tokens)
                 full_seq = traj.prompt_tokens + traj.completion_tokens[:-1]
                 full_ids = mx.array(full_seq, dtype=mx.int32)
                 comp_ids = mx.array(traj.completion_tokens, dtype=mx.int32)
                 old_lps = mx.array(traj.old_logprobs, dtype=mx.float32)
 
-                loss, grads = loss_and_grad(
-                    lm, full_ids, prompt_len, comp_ids, old_lps, traj.advantage
+                if config.loss_reduction == "token":
+                    traj_weight = comp_len / max(1, total_active_tokens)
+                else:
+                    traj_weight = 1.0 / len(active_trajs)
+
+                # Stage 1: Detached forward -> O(chunk * V) head backward
+                fwd_cache = lm.make_cache() if hasattr(lm, "make_cache") else None
+                hidden_det = mx.stop_gradient(lm.model(full_ids[None, :], cache=fwd_cache))
+                comp_h_det = hidden_det[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
+                mx.eval(comp_h_det)
+                del hidden_det, fwd_cache
+
+                loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
+                    comp_h_det,
+                    head_weight,
+                    comp_ids,
+                    old_lps,
+                    traj.advantage,
+                    chunk_size=config.logprob_chunk_size,
+                    clip_low=config.clip_low,
+                    clip_high=config.clip_high,
+                    tis_max_ratio=config.tis_max_ratio,
+                    loss_scale=traj_weight,
+                    compute_weight_grad=head_trainable,
                 )
+                del comp_h_det
+
+                if head_trainable and grad_w is not None:
+                    acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                    mx.eval(acc_head_grad)
+                    del grad_w
+
+                # Stage 2: Backpropagate `grad_h` through the backbone
+                _, grads = backbone_vg(lm, full_ids, prompt_len, comp_len, grad_h)
                 if acc_grads is None:
                     acc_grads = grads
                 else:
                     acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
 
-                mx.eval(loss, acc_grads)
-                del grads
+                mx.eval(acc_grads)
+                del grads, grad_h
                 mx.clear_cache()
-                total_loss += float(loss.item())
-                active_count += 1
 
-        if active_count == 0 or acc_grads is None:
-            return 0.0
+                total_loss += loss_val
+                sum_clip += m_t["clip_frac"] * comp_len
+                sum_tis += m_t["tis_clip_frac"] * comp_len
+                sum_ratio += m_t["ratio_mean"] * comp_len
+                sum_kl += m_t["approx_kl"] * comp_len
+                max_ratio = max(max_ratio, m_t["ratio_max"])
 
-        if active_count > 1 or dist.is_distributed:
-            inv_n = 1.0 / active_count
-            mean_grads = tree_map(lambda g: dist.all_mean(g * inv_n), acc_grads)
-            del acc_grads
-        else:
-            mean_grads = acc_grads
-            del acc_grads
-        self.optimizer.update(lm, mean_grads)
-        del mean_grads
-        import gc
+        if head_trainable and acc_head_grad is not None:
+            if tied:
+                emb_g = acc_grads["model"]["embed_tokens"]["weight"]
+                acc_grads["model"]["embed_tokens"]["weight"] = emb_g + acc_head_grad
+            else:
+                acc_grads["lm_head"] = {"weight": acc_head_grad}
 
+        if dist.is_distributed:
+            acc_grads = tree_map(lambda g: dist.all_mean(g), acc_grads)
+
+        grad_norm = self.optimizer.update(lm, acc_grads)
+        del acc_grads, acc_head_grad
         gc.collect()
         mx.eval(lm.parameters())
         mx.synchronize()
         mx.clear_cache()
-        return total_loss / active_count
+
+        metrics = {
+            "active_trajs": float(len(active_trajs)),
+            "grad_norm": float(grad_norm),
+            "clip_frac": sum_clip / max(1, total_active_tokens),
+            "tis_clip_frac": sum_tis / max(1, total_active_tokens),
+            "ratio_mean": sum_ratio / max(1, total_active_tokens),
+            "ratio_max": float(max_ratio),
+            "approx_kl": sum_kl / max(1, total_active_tokens),
+        }
+        return total_loss, metrics
 
     def get_weights(self) -> object:
         return None

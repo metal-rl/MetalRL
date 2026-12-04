@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
+from pathlib import Path
+
+import mlx.core as mx
 
 from metalrl.buffer import InMemoryTrajectoryBuffer, TrajectoryBuffer, compute_group_advantages
 from metalrl.config import TrainConfig
@@ -20,6 +25,15 @@ class Learner(ABC):
     @abstractmethod
     def update(self, batch: RolloutBatch, config: TrainConfig, dist: DistContext) -> float:
         """Run forward/backward + optimizer step and return scalar loss."""
+
+    def update_with_metrics(
+        self,
+        batch: RolloutBatch,
+        config: TrainConfig,
+        dist: DistContext,
+    ) -> tuple[float, dict[str, float]]:
+        """Run update and optionally return extra scalar diagnostics."""
+        return float(self.update(batch, config, dist)), {}
 
     def get_weights(self) -> object:
         """Expose current weights for colocated or distributed rollout sync."""
@@ -38,6 +52,7 @@ class RLVRTrainer:
         *,
         buffer: TrajectoryBuffer | None = None,
         dist: DistContext | None = None,
+        on_checkpoint: Callable[[int, TrainMetrics], None] | None = None,
     ) -> None:
         self.config = config
         self.rollout_engine = rollout_engine
@@ -45,6 +60,16 @@ class RLVRTrainer:
         self.learner = learner
         self.buffer = buffer if buffer is not None else InMemoryTrajectoryBuffer()
         self.dist = dist if dist is not None else init_distributed(config.distributed.backend)
+        self.on_checkpoint = on_checkpoint
+
+    def _append_jsonl(self, metrics: TrainMetrics) -> None:
+        if not self.config.log_jsonl or not self.dist.is_master:
+            return
+        log_path = Path(self.config.log_jsonl)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        record = asdict(metrics)
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def run_step(self, step: int, prompts: Sequence[PromptItem]) -> TrainMetrics:
         """Execute one full RLVR step: rollout -> verify -> advantage -> learner update."""
@@ -59,9 +84,12 @@ class RLVRTrainer:
         compute_group_advantages(trajectories, normalize_std=normalize_std)
         t2 = time.perf_counter()
 
+        zero_adv = sum(1 for t in trajectories if abs(t.advantage) < 1e-8)
+        zero_adv_frac = zero_adv / len(trajectories) if trajectories else 1.0
+
         self.buffer.put(RolloutBatch(step=step, trajectories=trajectories))
         batch = self.buffer.get()
-        loss = self.learner.update(batch, self.config, self.dist)
+        loss, extra = self.learner.update_with_metrics(batch, self.config, self.dist)
         self.rollout_engine.sync_weights(self.learner.get_weights())
         t3 = time.perf_counter()
 
@@ -71,7 +99,12 @@ class RLVRTrainer:
             if batch.num_trajectories > 0
             else 0.0
         )
-        return TrainMetrics(
+        merged_extra = dict(extra)
+        merged_extra.setdefault("zero_adv_frac", zero_adv_frac)
+        merged_extra.setdefault("peak_mem_gb", mx.get_peak_memory() / 1e9)
+        merged_extra.setdefault("active_mem_gb", mx.get_active_memory() / 1e9)
+
+        metrics = TrainMetrics(
             step=step,
             loss=float(loss),
             mean_reward=mean_reward,
@@ -79,19 +112,31 @@ class RLVRTrainer:
             rollout_seconds=t1 - t0,
             verify_seconds=t2 - t1,
             update_seconds=t3 - t2,
+            extra=merged_extra,
         )
+        self._append_jsonl(metrics)
+        return metrics
 
     def train(
         self,
         prompt_provider: Callable[[int], Sequence[PromptItem]],
         on_step: Callable[[TrainMetrics], None] | None = None,
+        *,
+        start_step: int = 1,
     ) -> list[TrainMetrics]:
-        """Run `config.num_steps` iterations of RLVR."""
+        """Run RLVR from `start_step` through `config.num_steps` (inclusive)."""
         history: list[TrainMetrics] = []
-        for step in range(1, self.config.num_steps + 1):
+        for step in range(start_step, self.config.num_steps + 1):
             prompts = prompt_provider(step)
             metrics = self.run_step(step, prompts)
             history.append(metrics)
             if on_step is not None:
                 on_step(metrics)
+            if (
+                self.on_checkpoint is not None
+                and self.config.checkpoint_every > 0
+                and step % self.config.checkpoint_every == 0
+                and self.dist.is_master
+            ):
+                self.on_checkpoint(step, metrics)
         return history

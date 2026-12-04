@@ -1,8 +1,16 @@
-"""Model adapters for MetalRL."""
+"""Model adapters for MetalRL (Inkling-2-Mini, Qwen4-35B-A3B, and Unlimited-SVG)."""
 
+from metalrl.models.inkling2_mini import (
+    Inkling2MiniLearner,
+    Inkling2MiniRolloutEngine,
+    dequantize_inkling2_experts,
+    format_inkling2_prompt,
+    load_inkling2_mini,
+)
 from metalrl.models.qwen4_moe import (
     Qwen4FullParamLearner,
     Qwen4TextRolloutEngine,
+    format_qwen4_prompt,
     load_qwen4_35b,
 )
 from metalrl.models.unlimited_svg import (
@@ -13,10 +21,16 @@ from metalrl.models.unlimited_svg import (
 )
 
 __all__ = [
+    "Inkling2MiniLearner",
+    "Inkling2MiniRolloutEngine",
     "Qwen4FullParamLearner",
     "Qwen4TextRolloutEngine",
     "UnlimitedSVGLearner",
     "UnlimitedSVGRolloutEngine",
+    "dequantize_inkling2_experts",
+    "format_inkling2_prompt",
+    "format_qwen4_prompt",
+    "load_inkling2_mini",
     "load_qwen4_35b",
     "load_unlimited_svg",
     "prepare_svg_prompt",

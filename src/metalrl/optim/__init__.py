@@ -1,10 +1,12 @@
-"""Hybrid Muon (2D/3D hidden & MoE layers) + AdamW (1D/embeddings/routers) optimizer."""
+"""Hybrid Muon + AdamW optimizers with 8-bit state compression and stochastic rounding."""
 
 from metalrl.optim.hybrid import (
     HybridMuonAdamW,
     ParameterGroups,
     QuantizedTensor8Bit,
     classify_parameters,
+    clip_grad_norm,
+    compute_grad_norm,
     dequantize_int8_block,
     newton_schulz_orthogonalize,
     quantize_int8_block,
@@ -16,6 +18,8 @@ __all__ = [
     "ParameterGroups",
     "QuantizedTensor8Bit",
     "classify_parameters",
+    "clip_grad_norm",
+    "compute_grad_norm",
     "dequantize_int8_block",
     "newton_schulz_orthogonalize",
     "quantize_int8_block",

@@ -23,21 +23,30 @@
 
 **MetalRL** is an open-source **RLVR (Reinforcement Learning with Verifiable Rewards)** training framework designed natively for **Apple Silicon Unified Memory Architecture (UMA)**.
 
-While most RL frameworks are architected around datacenter GPU topologies with separate rollout/training clusters and heavyweight weight serialization, MetalRL is built **UMA-first** — enabling full-parameter post-training on a single desktop Mac and scaling cleanly to Thunderbolt RDMA (`JACCL`) multi-Mac stacks without rewriting training code.
+While most RL frameworks are architected around datacenter GPU topologies with separate rollout/training clusters and heavyweight weight serialization, MetalRL is built **UMA-first** — enabling full-parameter and mixed-precision post-training on a single desktop Mac and scaling cleanly to Thunderbolt RDMA (`JACCL`) multi-Mac stacks without rewriting training code.
 
 ## Key Features
 
-- **Unified Memory First (Colocated & Zero-Copy)**: `RolloutEngine` and `Learner` share the exact same `mx.array` weight tensors in unified memory with zero serialization and zero copy, releasing KV/recurrent caches cleanly before entering the backward pass.
-- **Full-Parameter Low-Precision Optimization**: Hybrid **8-bit blockwise Muon** (for 2D linear and batched 3D MoE expert matrices, >95% of parameters) + **AdamW** (embeddings, routers, norms, biases), paired with **unbiased BF16/FP16 Stochastic Rounding** to preserve small $10^{-6}$-scale RLVR updates without FP32 master weight copies.
-- **Zero-VRAM Sparse / PLE Table Offload**: `MmapShardedEmbedding` streams frozen sharded embedding tables (such as large N-gram / Per-Layer Embedding tables) directly from safetensors via bit-exact BF16 `mmap`, consuming **0 GB** of GPU wired memory.
-- **Memory-Efficient Policy Loss**: **Chunked Cross-Entropy Logprobs** avoid materializing `[B, L, V]` FP32 logits; first-class **GRPO**, **Dr.GRPO**, and **DAPO** (asymmetric clipping) with **Truncated Importance Sampling (TIS)** and `beta = 0` default (no Reference model copy).
-- **Clean Four-Stage Decoupling**: Modular `RolloutEngine`, `VerifierPool`, `TrajectoryBuffer`, and `Learner` interfaces plus `mlx.distributed` (`JACCL`) primitives support seamless transition from single-node UMA to multi-Mac DP and disaggregated Rollout/Learner topologies.
+- **Unified Memory First (Colocated & Zero-Copy)**: `RolloutEngine` and `Learner` share the exact same `mx.array` weight tensors in unified memory with zero serialization and zero copy, running batched group rollouts and releasing KV/recurrent caches cleanly before backward.
+- **Custom Metal Kernels (`mx.fast.metal_kernel`)**: Shape-generic, single-pipeline Metal kernels for **unbiased IEEE-754 BF16/FP16 Stochastic Rounding** (inline PCG hash RNG, zero temporary random buffers) and **single-pass 8-bit blockwise quantization/dequantization** powering our hybrid **Muon + AdamW** optimizer.
+- **True $O(\text{chunk} \times V)$ Decoupled Head Backward & Gradient Checkpointing**: `chunked_rlvr_head_backward` evaluates LM-head projections one chunk at a time outside the backbone autograd graph (supporting logit softcapping and unpadded vocab slicing), paired with layer-wise `mx.checkpoint` across deep/looped backbones.
+- **Zero-VRAM Sparse / PLE Table Offload**: `MmapShardedEmbedding` streams frozen sharded embedding tables (such as Qwen4's ~41 GB N-gram PLE table) directly from safetensors via bit-exact BF16 `mmap`, consuming **0 GB** of GPU wired memory.
+- **Production RLVR Loop**: First-class **GRPO**, **Dr.GRPO**, and **DAPO** (asymmetric clipping + token-level reduction) with **Truncated Importance Sampling (TIS)**, streaming zero-copy L2 `grad_clip_norm`, `safetensors` checkpoint save/resume (including 8-bit optimizer states), JSONL observability (`grad_norm`, `clip_frac`, `approx_kl`, peak VRAM), and built-in **Countdown**, **Math**, and **SVG** verifiers.
 
 ```text
 Prompts ──▶ RolloutEngine ──▶ VerifierPool (CPU) ──▶ TrajectoryBuffer ──▶ Learner
                  ▲                                                          │
                  └────────────── Shared mx.array / JACCL sync ──────────────┘
 ```
+
+## Supported Flagship Models
+
+MetalRL initially focuses on deep, first-class support for two next-generation sparse MoE architectures on Apple Silicon:
+
+| Model | Architecture | Training Modes |
+| :--- | :--- | :--- |
+| **Inkling-2-Mini** | 26.4B Looped MoE (24 physical / 48 looped visits, 128 experts, native NVFP4 + MXFP8) | Native mixed-precision backbone RLVR (~41 GB peak, runs on 48 GB+ Macs) or `--dequantize-experts` full-parameter 26B RLVR (128 GB+ Macs) |
+| **Qwen4-35B-A3B** | 35B-A3B Hybrid GDN + QSA + 256-expert MoE + PLE | Full-parameter 35B RLVR with 0-VRAM `mmap` N-gram offload & 8-bit Muon (256 GB Macs) |
 
 ## Quickstart
 
@@ -52,30 +61,63 @@ uv run metalrl info
 uv run pytest
 ```
 
+## Verified Training Curve (Open-Source Dataset)
+
+Real 24-step DAPO RLVR run of **Inkling-2-Mini** (26.4B Looped MoE, native NVFP4 + MXFP8) on [`Jiayi-Pan/Countdown-Tasks-3to4`](https://huggingface.co/datasets/Jiayi-Pan/Countdown-Tasks-3to4) on a single Apple M5 Ultra Mac Studio (flat **41.3 GB** peak VRAM, **0.00045** mean KL, reward climbing from **0.471** in Steps 1–12 to **0.709** in Steps 19–24 while completion length drops from **313 → 237** tokens):
+
+<p align="center">
+  <img alt="Inkling-2-Mini Countdown RLVR Training Curve" src="docs/_static/inkling2_countdown_curve.svg" width="100%">
+</p>
+
 ## Examples
 
-### MoE Full-Parameter RLVR (e.g., Qwen4-35B-A3B)
+### Inkling-2-Mini RLVR (Countdown / Math)
 
 ```bash
 uv sync --extra svg
-uv run python scripts/train_qwen4_35b.py \
-  --model /path/to/model \
-  --steps 2 \
+uv run python scripts/train_inkling2_mini.py \
+  --model /path/to/Inkling-2-Mini-nvfp4 \
+  --task countdown \
+  --dataset Jiayi-Pan/Countdown-Tasks-3to4 \
+  --num-problems 128 \
+  --steps 24 \
+  --prompts-per-step 2 \
   --group-size 4 \
-  --max-tokens 256 \
-  --state-bits 8
+  --max-tokens 448 \
+  --muon-lr 1.5e-5 \
+  --adamw-lr 3e-6 \
+  --checkpoint-dir runs/inkling2_countdown \
+  --checkpoint-every 12 \
+  --log-jsonl runs/inkling2_countdown/metrics.jsonl
 ```
 
-### Multimodal VLM RLVR (e.g., Unlimited-SVG)
+Add `--dequantize-experts` on 128–256 GB Macs for full-parameter 26B MoE training, or `--resume` to continue from the latest checkpoint.
+
+### Qwen4-35B-A3B Full-Parameter RLVR (Countdown / Math / SVG)
 
 ```bash
-uv run python scripts/train_unlimited_svg.py --steps 2 --group-size 4
+uv run python scripts/train_qwen4_35b.py \
+  --model /path/to/Qwen4-35B-A3B \
+  --task countdown \
+  --steps 10 \
+  --group-size 4 \
+  --max-tokens 384 \
+  --state-bits 8 \
+  --checkpoint-dir runs/qwen4_countdown \
+  --checkpoint-every 5 \
+  --log-jsonl runs/qwen4_countdown/metrics.jsonl
+```
+
+### Plot Training Curves
+
+```bash
+uv run python scripts/plot_metrics.py runs/inkling2_countdown/metrics.jsonl -o runs/inkling2_countdown/curve.svg
 ```
 
 ## Roadmap
 
-- **Single-Node UMA**: Colocated zero-copy rollout/learner, 8-bit Hybrid Muon + AdamW with stochastic rounding, chunked logprobs, DAPO/Dr.GRPO + TIS, zero-VRAM `mmap` embedding offload, pluggable CPU verifiers.
-- **Production & Metal Kernels**: Checkpointing & resume, gradient checkpointing, MXFP8 rollout precision, structured observability, custom Metal kernels (fused Chunked CE, recurrent/GDN backward, fused stochastic rounding), and expanded verifier suites (math, code, multi-turn environments).
+- **Single-Node UMA**: Colocated zero-copy batched rollout/learner, custom Metal kernels (fused BF16/FP16 stochastic rounding & 8-bit block quant/dequant), true $O(\text{chunk} \times V)$ decoupled head backward, gradient checkpointing, checkpoint save/resume, zero-VRAM `mmap` embedding offload, Countdown/Math/SVG verifiers, first-class **Inkling-2-Mini** & **Qwen4-35B-A3B** support.
+- **Kernels & Rollout Acceleration**: Fused Metal Chunked Cross-Entropy kernel, differentiable GDN / banded-mask Metal backward kernels, MXFP8 rollout precision, and sandboxed code execution verifiers.
 - **Multi-Mac RDMA (`JACCL`)**: Data-parallel gradient aggregation and disaggregated Rollout/Learner roles over Thunderbolt RDMA.
 - **Cluster Scale**: Asynchronous Rollout/Learner pools with off-policy correction (TIS / CISPO).
 

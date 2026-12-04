@@ -14,26 +14,32 @@ Prompts ──▶ RolloutEngine ──▶ VerifierPool (CPU) ──▶ Trajector
 
 | Module | Responsibility | Single-Node Mode | Multi-Node Mode (`JACCL`) |
 | :--- | :--- | :--- | :--- |
-| `rollout` | Batched generation & old logprob collection | Shares weights in UMA; releases KV cache before update | Dedicated rollout ranks or DP ranks |
-| `verifier` | Deterministic reward evaluation (math, code, tests) | Local `ProcessPoolExecutor` saturating CPU cores | Distributed worker pool |
-| `buffer` | Trajectory storage & group advantage normalization | In-memory list / ring buffer | ZeroMQ / gRPC / shared queue |
-| `learner` | Micro-batched forward/backward, chunked logprobs, optimizer step | In-place update on shared weights | DP `all_sum` or FSDP/ZeRO-3 via `JACCL` |
+| `rollout` | Batched group generation & old logprob collection | Shares weights in UMA; runs fast eval Metal kernels; drops caches before backward | Dedicated rollout ranks or DP ranks |
+| `verifier` | Deterministic reward evaluation (`Countdown`, `Math`, `SVG`, custom) | Local concurrent `VerifierPool` on CPU cores | Distributed worker pool |
+| `buffer` | Trajectory storage & group advantage normalization (GRPO / Dr.GRPO) | In-memory FIFO buffer | ZeroMQ / gRPC / shared queue |
+| `learner` | Decoupled $O(\text{chunk} \times V)$ head backward, checkpointed backbone backward, optimizer step | In-place update on shared weights | DP `all_sum` or FSDP/ZeRO-3 via `JACCL` |
 
-## 2. Precision & Memory Model (No FP32 Resident Tensors)
+## 2. Precision, Kernels & Memory Model (No FP32 Resident Copies)
 
-To fit 14B Dense and 35B-A3B MoE full-parameter RLVR within 256 GB Unified Memory (~225 GB usable):
+To fit **Inkling-2-Mini (26.4B Looped MoE)** within 48 GB (native NVFP4+MXFP8 backbone) or 128–256 GB (full-parameter 26B) and **Qwen4-35B-A3B** full-parameter RLVR within 256 GB Unified Memory (~240 GB MLX working set):
 
-- **Master Weights**: `FP16` (10-bit mantissa preserves small $1\text{e-}6$ RLVR updates) with optional Stochastic Rounding.
-- **Forward / Backward Compute & Activations**: `MXFP8` / `BF16` via Metal 4 Neural Accelerators.
-- **Optimizer (Hybrid)**:
-  - 2D hidden linear layers (Attention, GDN, MoE experts, >95% params): **Muon** (single momentum state, 8-bit quantized).
-  - Embeddings, LM Head, MoE Router, 1D norms/biases/gates: **AdamW**.
-  - Optional N-gram / Per-Layer Embedding (PLE) tables: **frozen** during RLVR.
-- **KL Reference**: Default `beta = 0` (DAPO / Dr.GRPO paradigm), eliminating the $2P$ GB reference model copy.
-- **Logprobs**: Chunked Cross-Entropy over sequence length to avoid materializing `[B, L, V]` FP32 logits.
+- **Master Weights**: Native `BF16` / `FP16` (or native mixed `NVFP4`/`MXFP8` experts + `BF16` backbone for Inkling-2-Mini), updated via fused Metal **IEEE-754 Stochastic Rounding** (`metalrl.kernels.metal_stochastic_round`) with inline PCG hash RNG to preserve $10^{-6}$-scale RLVR updates without FP32 master copies.
+- **Optimizer (Hybrid Muon + AdamW)**:
+  - 2D hidden linear layers & batched 3D MoE expert tensors (>95% of full-param models): **8-bit blockwise Muon** (single momentum state compressed via fused Metal int8 block quant/dequant kernels, ~1.02 bytes/param).
+  - Embeddings, LM Head, MoE Routers, AttentionResidual/Loop queries, ShortConvs, 1D norms/biases: **AdamW** (8-bit first moment, FP32 second moment).
+  - Frozen sparse tables (e.g., Qwen4 ~41 GB N-gram PLE shards): streamed via bit-exact BF16 `MmapShardedEmbedding` at **0 GB GPU VRAM**.
+  - Streaming L2 `grad_clip_norm` computed per tensor with zero extra full-model gradient copies.
+- **KL Reference**: Default `beta = 0` (DAPO / Dr.GRPO paradigm), eliminating the $2P$ GB reference model copy while still logging on-policy `approx_kl` and `clip_frac`.
+- **True $O(\text{chunk} \times V)$ Decoupled Head Backward**: `chunked_rlvr_head_backward` runs LM-head projections (including Inkling-2 logit softcapping and unpadded vocab slicing) one sequence chunk at a time outside the backbone autograd graph, freeing each `[chunk, V]` logits tensor immediately before the next chunk starts, then backpropagates `grad_hidden` through the layer-wise `mx.checkpoint` backbone.
+- **Checkpointing**: Safetensors persistence (`metalrl.checkpoint`) saves trainable weights and 8-bit quantized optimizer buffers + `step_count` for exact resume.
 
-## 3. Scaling Roadmap
+## 3. Flagship Model Support
 
-- **Phase 1 (Single Mac Studio — M5 Ultra 256 GB)**: Colocated single process, zero-copy weights, FP16 Master + 8-bit Muon, Chunked Logprobs, GDN/MoE support.
-- **Phase 2 (2–8 Mac Stack — Thunderbolt 5 RDMA + `JACCL`)**: Pure DP gradient `all_sum` or Rollout/Learner role separation (broadcasting MXFP8 weights over RDMA).
+1. **Inkling-2-Mini (`inkling2_loop`)**: 24 physical layers executing 48 looped visits (`layers 6..17 × 3` with `MessageController` & `MessageAttentionResidual`), 128 routed experts (native NVFP4 layers 0–19, MXFP8 layers 20–23), `final_logit_softcapping = 30.0`, `unpadded_vocab_size = 200058`. Switches inference-only `banded_additive_mask` and fused eval kernels onto differentiable MLX paths during backward while preserving full inference kernel speed during batched rollout.
+2. **Qwen4-35B-A3B (`qwen4_moe`)**: Hybrid GDN linear attention + QSA sparse attention + 256-expert MoE + 4-stream Hyper-Connections + ~41 GB N-gram PLE (`MmapShardedEmbedding`). Switches GDN/QSA/RoPE inference kernels onto differentiable MLX paths during backward with per-layer `mx.checkpoint`.
+
+## 4. Scaling Roadmap
+
+- **Phase 1 (Single Mac — 48 GB to 256 GB UMA)**: Colocated zero-copy batched rollout & checkpointed learner, custom Metal SR & int8 kernels, true $O(\text{chunk} \times V)$ head backward, checkpoint save/resume, Inkling-2-Mini & Qwen4-35B-A3B.
+- **Phase 2 (2–8 Mac Stack — Thunderbolt 5 RDMA + `JACCL`)**: Pure DP gradient `all_mean` or Rollout/Learner role separation over RDMA.
 - **Phase 3 (Apple Silicon Cluster)**: Asynchronous Rollout Pool + Learner Pool with TIS / CISPO off-policy correction.

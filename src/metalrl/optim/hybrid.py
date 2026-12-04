@@ -1,19 +1,26 @@
 """Hybrid Muon (2D & batched 3D MoE matrices) + AdamW (1D/embeddings/routers) optimizer.
 
-Supports 8-bit blockwise momentum compression (1 byte/param + fp16 block scales) and
-unbiased stochastic rounding for low-precision (FP16 / BF16) master weights.
+Uses fused Metal kernels for 8-bit blockwise momentum compression (1 byte/param + fp16 scales)
+and unbiased IEEE-754 stochastic rounding for low-precision (FP16 / BF16) master weights.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from metalrl.config import OptimizerConfig
+from metalrl.kernels import (
+    QuantizedTensor8Bit,
+    metal_dequantize_int8_block,
+    metal_quantize_int8_block,
+    metal_stochastic_round,
+)
 
 _ADAMW_NAME_HINTS = (
     "embed",
@@ -21,13 +28,23 @@ _ADAMW_NAME_HINTS = (
     "router",
     ".gate.",
     "_gate.",
+    "gate_weight",
+    "e_score",
     "norm",
     "bias",
     "conv1d",
+    "sconv",
     "a_log",
     "dt_bias",
     "hyper_connection",
     "indexer",
+    ".query",
+    "message_queries",
+    "rel_proj",
+    "rel_scale",
+    "q_scale",
+    "sink_proj",
+    "static_weight",
 )
 
 
@@ -40,69 +57,49 @@ class ParameterGroups:
     frozen: list[str] = field(default_factory=list)
 
 
-@dataclass(slots=True)
-class QuantizedTensor8Bit:
-    """Blockwise symmetric int8 tensor with float16 scales."""
-
-    data: mx.array
-    scales: mx.array
-    shape: tuple[int, ...]
-    pad: int
-    block_size: int
-
-
 def quantize_int8_block(x: mx.array, block_size: int = 128) -> QuantizedTensor8Bit:
     """Quantize an array into symmetric int8 blocks with fp16 per-block scales."""
-    shape = x.shape
-    flat = x.astype(mx.float32).reshape(-1)
-    n = flat.shape[0]
-    pad = (block_size - (n % block_size)) % block_size
-    if pad > 0:
-        flat = mx.pad(flat, [(0, pad)])
-    blocks = flat.reshape(-1, block_size)
-    max_abs = mx.max(mx.abs(blocks), axis=-1, keepdims=True)
-    scales = mx.maximum(max_abs / 127.0, 1e-12)
-    q = mx.round(mx.clip(blocks / scales, -127.0, 127.0)).astype(mx.int8)
-    return QuantizedTensor8Bit(
-        data=q,
-        scales=scales.astype(mx.float16),
-        shape=shape,
-        pad=pad,
-        block_size=block_size,
-    )
+    return metal_quantize_int8_block(x, block_size=block_size)
 
 
 def dequantize_int8_block(qt: QuantizedTensor8Bit, dtype: mx.Dtype = mx.float32) -> mx.array:
     """Reconstruct a blockwise int8 tensor back to floating-point."""
-    flat = (qt.data.astype(mx.float32) * qt.scales.astype(mx.float32)).reshape(-1)
-    if qt.pad > 0:
-        flat = flat[: flat.shape[0] - qt.pad]
-    return flat.reshape(qt.shape).astype(dtype)
+    return metal_dequantize_int8_block(qt, dtype=dtype)
 
 
 def stochastic_round(x_f32: mx.array, target_dtype: mx.Dtype) -> mx.array:
     """Unbiased stochastic rounding from float32 to bfloat16 or float16."""
-    if target_dtype == mx.float32:
-        return x_f32
-    if target_dtype == mx.bfloat16:
-        # Exact IEEE-754 BF16 SR: add random 16-bit integer to lower mantissa bits.
-        bits = x_f32.astype(mx.float32).view(mx.uint32)
-        rand16 = mx.random.randint(0, 1 << 16, shape=bits.shape, dtype=mx.uint32)
-        rounded = (bits + rand16) & mx.array(0xFFFF0000, dtype=mx.uint32)
-        return rounded.view(mx.float32).astype(mx.bfloat16)
-    if target_dtype == mx.float16:
-        # Unbiased dithering scaled to FP16 ULP (~2^-10 * |x|, floored at subnormal step 2^-24).
-        ulp = mx.maximum(mx.abs(x_f32) * (2.0**-10), 2.0**-24)
-        noise = (mx.random.uniform(shape=x_f32.shape, dtype=mx.float32) - 0.5) * ulp
-        return (x_f32 + noise).astype(mx.float16)
-    return x_f32.astype(target_dtype)
+    return metal_stochastic_round(x_f32, target_dtype)
+
+
+def compute_grad_norm(flat_grads: dict[str, mx.array]) -> float:
+    """Compute global L2 gradient norm in FP32 without materializing a full-tree copy."""
+    if not flat_grads:
+        return 0.0
+    total_sq = 0.0
+    for grad in flat_grads.values():
+        g32 = grad.astype(mx.float32)
+        sq = mx.sum(g32 * g32)
+        mx.eval(sq)
+        total_sq += float(sq.item())
+    return math.sqrt(max(0.0, total_sq))
+
+
+def clip_grad_norm(grads: Any, max_norm: float) -> tuple[Any, float]:
+    """Clip a pytree of gradients by global L2 norm, returning `(clipped_grads, total_norm)`."""
+    flat = dict(tree_flatten(grads))
+    total_norm = compute_grad_norm(flat)
+    if max_norm > 0.0 and total_norm > max_norm:
+        scale = max_norm / (total_norm + 1e-6)
+        return tree_map(lambda g: g * scale, grads), total_norm
+    return grads, total_norm
 
 
 def classify_parameters(
     named_params: dict[str, mx.array],
     freeze_patterns: tuple[str, ...] = ("ngram", "ple"),
 ) -> ParameterGroups:
-    """Partition parameters into Muon (2D/3D expert matrices), AdamW, and frozen groups."""
+    """Partition parameters into Muon (2D/3D hidden/MoE matrices), AdamW, and frozen groups."""
     groups = ParameterGroups()
     for name, tensor in named_params.items():
         lower = name.lower()
@@ -143,6 +140,7 @@ class HybridMuonAdamW:
     def __init__(self, config: OptimizerConfig) -> None:
         self.config = config
         self.step_count = 0
+        self.last_grad_norm = 0.0
         self._muon_buf: dict[str, mx.array | QuantizedTensor8Bit] = {}
         self._adam_m: dict[str, mx.array | QuantizedTensor8Bit] = {}
         self._adam_v: dict[str, mx.array] = {}
@@ -161,8 +159,8 @@ class HybridMuonAdamW:
             return stochastic_round(x_f32, orig_dtype)
         return x_f32.astype(orig_dtype)
 
-    def update(self, model: nn.Module, gradients: dict) -> None:
-        """Apply one hybrid Muon + AdamW step in-place, freeing old weights and grads per tensor."""
+    def update(self, model: nn.Module, gradients: dict) -> float:
+        """Apply one hybrid Muon + AdamW step in-place, returning global pre-clip grad norm."""
         self.step_count += 1
         flat_params = dict(tree_flatten(model.trainable_parameters()))
         flat_grads = dict(tree_flatten(gradients))
@@ -173,6 +171,18 @@ class HybridMuonAdamW:
         muon_set = set(groups.muon)
         frozen_set = set(groups.frozen)
         use_8bit = self.config.state_bits == 8
+
+        active_grads = {
+            k: v for k, v in flat_grads.items() if k in flat_params and k not in frozen_set
+        }
+        grad_norm = compute_grad_norm(active_grads)
+        self.last_grad_norm = grad_norm
+        del active_grads
+
+        max_norm = self.config.grad_clip_norm
+        grad_scale = 1.0
+        if max_norm is not None and max_norm > 0.0 and grad_norm > max_norm:
+            grad_scale = max_norm / (grad_norm + 1e-6)
 
         beta1 = 0.9
         beta2 = 0.999
@@ -187,16 +197,18 @@ class HybridMuonAdamW:
                 continue
 
             orig_dtype = param.dtype
+            g_f32 = grad.astype(mx.float32)
+            if grad_scale != 1.0:
+                g_f32 = g_f32 * grad_scale
+
             if name in muon_set:
                 prev = self._muon_buf.get(name)
                 if prev is None:
-                    buf = grad.astype(mx.float32)
+                    buf = g_f32
                 elif isinstance(prev, QuantizedTensor8Bit):
-                    buf = self.config.muon_momentum * dequantize_int8_block(prev) + grad.astype(
-                        mx.float32
-                    )
+                    buf = self.config.muon_momentum * dequantize_int8_block(prev) + g_f32
                 else:
-                    buf = self.config.muon_momentum * prev + grad.astype(mx.float32)
+                    buf = self.config.muon_momentum * prev.astype(mx.float32) + g_f32
 
                 state = (
                     quantize_int8_block(buf)
@@ -219,14 +231,13 @@ class HybridMuonAdamW:
                         mx.eval(casted, state)
                 model.update(tree_unflatten([(name, casted)]))
             else:
-                g_f32 = grad.astype(mx.float32)
                 prev_m = self._adam_m.get(name)
                 if prev_m is None:
                     m = (1.0 - beta1) * g_f32
                 elif isinstance(prev_m, QuantizedTensor8Bit):
                     m = beta1 * dequantize_int8_block(prev_m) + (1.0 - beta1) * g_f32
                 else:
-                    m = beta1 * prev_m + (1.0 - beta1) * g_f32
+                    m = beta1 * prev_m.astype(mx.float32) + (1.0 - beta1) * g_f32
 
                 v = self._adam_v.get(name)
                 if v is None:
@@ -253,4 +264,73 @@ class HybridMuonAdamW:
                         mx.eval(casted, state_m, v)
                 model.update(tree_unflatten([(name, casted)]))
 
-            del param, grad, casted
+            del param, grad, g_f32, casted
+
+        return grad_norm
+
+    def state_dict(self) -> tuple[dict[str, mx.array], dict[str, Any]]:
+        """Serialize optimizer tensors and quantization metadata for safetensors checkpointing."""
+        tensors: dict[str, mx.array] = {}
+        quant_meta: dict[str, dict[str, Any]] = {}
+
+        def _pack(prefix: str, store: dict[str, mx.array | QuantizedTensor8Bit]) -> None:
+            for name, val in store.items():
+                key = f"{prefix}.{name}"
+                if isinstance(val, QuantizedTensor8Bit):
+                    tensors[f"{key}.__qdata"] = val.data
+                    tensors[f"{key}.__qscales"] = val.scales
+                    quant_meta[key] = {
+                        "shape": list(val.shape),
+                        "pad": val.pad,
+                        "block_size": val.block_size,
+                    }
+                else:
+                    tensors[key] = val
+
+        _pack("muon_buf", self._muon_buf)
+        _pack("adam_m", self._adam_m)
+        for name, val in self._adam_v.items():
+            tensors[f"adam_v.{name}"] = val
+
+        meta: dict[str, Any] = {
+            "step_count": self.step_count,
+            "state_bits": self.config.state_bits,
+            "quant_meta": quant_meta,
+        }
+        return tensors, meta
+
+    def load_state_dict(self, tensors: dict[str, mx.array], meta: dict[str, Any]) -> None:
+        """Restore optimizer tensors and quantization metadata from a saved checkpoint."""
+        self.step_count = int(meta.get("step_count", 0))
+        quant_meta: dict[str, dict[str, Any]] = meta.get("quant_meta", {})
+        self._muon_buf.clear()
+        self._adam_m.clear()
+        self._adam_v.clear()
+
+        handled: set[str] = set()
+        for qkey, qinfo in quant_meta.items():
+            data = tensors[f"{qkey}.__qdata"]
+            scales = tensors[f"{qkey}.__qscales"]
+            handled.add(f"{qkey}.__qdata")
+            handled.add(f"{qkey}.__qscales")
+            qt = QuantizedTensor8Bit(
+                data=data,
+                scales=scales,
+                shape=tuple(int(d) for d in qinfo["shape"]),
+                pad=int(qinfo["pad"]),
+                block_size=int(qinfo["block_size"]),
+            )
+            if qkey.startswith("muon_buf."):
+                self._muon_buf[qkey[len("muon_buf.") :]] = qt
+            elif qkey.startswith("adam_m."):
+                self._adam_m[qkey[len("adam_m.") :]] = qt
+
+        for key, val in tensors.items():
+            if key in handled:
+                continue
+            if key.startswith("muon_buf."):
+                self._muon_buf[key[len("muon_buf.") :]] = val
+            elif key.startswith("adam_m."):
+                self._adam_m[key[len("adam_m.") :]] = val
+            elif key.startswith("adam_v."):
+                self._adam_v[key[len("adam_v.") :]] = val
