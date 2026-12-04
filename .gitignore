@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ML artifacts & checkpoints
+checkpoints/
+outputs/
+logs/
+wandb/
+*.safetensors
+*.npz
+*.gguf
+
+# macOS & IDEs
+.DS_Store
+.vscode/
+.idea/

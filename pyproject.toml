@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "metalrl"
+version = "0.1.0"
+description = "Native Apple Silicon RLVR training framework built on MLX and Metal 4"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11,<3.14"
+keywords = ["rl", "rlvr", "grpo", "mlx", "metal", "apple-silicon", "llm"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "mlx>=0.30.0",
+]
+
+[project.optional-dependencies]
+lm = [
+    "mlx-lm>=0.30.0",
+]
+svg = [
+    "mlx-vlm>=0.3.0",
+    "resvg-py>=0.2.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "huggingface-hub>=0.28.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+metalrl = "metalrl.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/metal-rl/MetalRL"
+Repository = "https://github.com/metal-rl/MetalRL"
+Issues = "https://github.com/metal-rl/MetalRL/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/metalrl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
