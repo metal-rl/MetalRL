@@ -785,7 +785,17 @@ class LoopedQwen4Learner(Learner):
     ) -> tuple[float, dict[str, float]]:
         lm: LoopedQwen4LanguageModel = self.model.language_model
         prepared: list[tuple[Trajectory, list[int], list[float], list[float] | None, int]] = []
+        router_items: list[tuple[Trajectory, int, float]] = []
         for t in batch.trajectories:
+            depth_adv = float(t.metadata.get("depth_advantage", t.advantage))
+            chosen_depth = int(t.metadata.get("chosen_depth", lm.active_num_passes))
+            if (
+                lm.depth_router is not None
+                and self.depth_loss_weight > 0.0
+                and t.prompt_tokens
+                and abs(depth_adv) >= 1e-8
+            ):
+                router_items.append((t, chosen_depth, depth_adv))
             if not t.completion_tokens or abs(t.advantage) < 1e-8:
                 continue
             if config.rollout.mask_truncated and t.truncated:
@@ -796,7 +806,7 @@ class LoopedQwen4Learner(Learner):
             if trainable_n > 0:
                 prepared.append((t, comp_t, old_lp_t, mask_t, trainable_n))
 
-        if not prepared:
+        if not prepared and not router_items:
             return 0.0, {"active_trajs": 0.0, "grad_norm": 0.0}
 
         total_active_tokens = sum(item[4] for item in prepared)
@@ -816,33 +826,17 @@ class LoopedQwen4Learner(Learner):
             comp_len: int,
             grad_h: mx.array,
             num_passes: int,
-            chosen_depth: int,
-            advantage: float,
-            traj_weight: float,
         ) -> mx.array:
-            hidden, anchor = _forward_looped_qwen4_backbone(
+            hidden, _ = _forward_looped_qwen4_backbone(
                 lang_model,
                 full_ids,
                 num_passes=num_passes,
                 gradient_checkpointing=config.gradient_checkpointing,
             )
             comp_hidden = hidden[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
-            token_proxy = mx.sum(
+            return mx.sum(
                 comp_hidden.astype(mx.float32) * mx.stop_gradient(grad_h.astype(mx.float32))
             )
-            if lang_model.depth_router is not None and self.depth_loss_weight > 0.0:
-                prompt_anchor = anchor[:, :prompt_len, :]
-                logits = lang_model.depth_router.logits_from_anchor(prompt_anchor)[0]
-                log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                probs = mx.exp(log_probs)
-                entropy = -mx.sum(probs * log_probs)
-                d_idx = lang_model.depth_router.depths.index(int(chosen_depth))
-                depth_pg = -float(advantage) * log_probs[d_idx]
-                depth_loss = (
-                    self.depth_loss_weight * float(traj_weight) * (depth_pg - self.depth_entropy_coef * entropy)
-                )
-                return token_proxy + depth_loss
-            return token_proxy
 
         backbone_vg = nn.value_and_grad(lm, _backbone_proxy_loss)
 
@@ -854,86 +848,138 @@ class LoopedQwen4Learner(Learner):
         sum_ratio = 0.0
         sum_depth = 0.0
 
-        with _differentiable_qwen4(lm.model.base):
-            for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
-                prompt_len = len(traj.prompt_tokens)
-                comp_len = len(comp_tokens)
-                full_seq = traj.prompt_tokens + comp_tokens[:-1]
-                full_ids = mx.array(full_seq, dtype=mx.int32)
-                comp_ids = mx.array(comp_tokens, dtype=mx.int32)
-                old_lps = mx.array(old_lp_list, dtype=mx.float32)
-                mask_arr = (
-                    mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
-                )
-                chosen_depth = int(traj.metadata.get("chosen_depth", lm.active_num_passes))
-                sum_depth += chosen_depth
-
-                traj_weight = (
-                    trainable_n / max(1, total_active_tokens)
-                    if config.loss_reduction == "token"
-                    else 1.0 / len(prepared)
-                )
-
-                # Stage 1: Detached forward -> O(chunk * V) head backward
-                fwd_cache = lm.make_cache()
-                hidden_det = mx.stop_gradient(
-                    lm.model(full_ids[None, :], cache=fwd_cache, num_passes=chosen_depth)
-                )
-                comp_h_det = hidden_det[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
-                mx.eval(comp_h_det)
-                del hidden_det, fwd_cache
-
-                loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
-                    comp_h_det,
-                    head_weight,
-                    comp_ids,
-                    old_lps,
-                    traj.advantage,
-                    loss_mask=mask_arr,
-                    chunk_size=config.logprob_chunk_size,
-                    clip_low=config.clip_low,
-                    clip_high=config.clip_high,
-                    tis_max_ratio=config.tis_max_ratio,
-                    mis_ratio_min=config.mis_ratio_min,
-                    mis_ratio_max=config.mis_ratio_max,
-                    mis_seq_ratio_max=config.mis_seq_ratio_max,
-                    loss_scale=traj_weight,
-                    compute_weight_grad=head_trainable,
-                )
-                del comp_h_det
-
-                if m_t["seq_mis_rejected"] < 0.5:
-                    if head_trainable and grad_w is not None:
-                        acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
-                        mx.eval(acc_head_grad)
-                        del grad_w
-
-                    _, grads = backbone_vg(
-                        lm,
-                        full_ids,
-                        prompt_len,
-                        comp_len,
-                        grad_h,
-                        chosen_depth,
-                        chosen_depth,
-                        traj.advantage,
-                        traj_weight,
+        if prepared:
+            with _differentiable_qwen4(lm.model.base):
+                for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
+                    prompt_len = len(traj.prompt_tokens)
+                    comp_len = len(comp_tokens)
+                    full_seq = traj.prompt_tokens + comp_tokens[:-1]
+                    full_ids = mx.array(full_seq, dtype=mx.int32)
+                    comp_ids = mx.array(comp_tokens, dtype=mx.int32)
+                    old_lps = mx.array(old_lp_list, dtype=mx.float32)
+                    mask_arr = (
+                        mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
                     )
-                    if acc_grads is None:
-                        acc_grads = grads
-                    else:
-                        acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
-                    mx.eval(acc_grads)
-                    del grads
-                else:
-                    del grad_w
-                del grad_h
-                mx.clear_cache()
+                    chosen_depth = int(traj.metadata.get("chosen_depth", lm.active_num_passes))
+                    sum_depth += chosen_depth
 
-                total_loss += loss_val
-                sum_clip += m_t["clip_frac"] * trainable_n
-                sum_kl += m_t["approx_kl"] * trainable_n
-                sum_ratio += m_t["ratio_mean"] * trainable_n
+                    traj_weight = (
+                        trainable_n / max(1, total_active_tokens)
+                        if config.loss_reduction == "token"
+                        else 1.0 / len(prepared)
+                    )
+
+                    # Stage 1: Detached forward -> O(chunk * V) head backward
+                    fwd_cache = lm.make_cache()
+                    hidden_det = mx.stop_gradient(
+                        lm.model(full_ids[None, :], cache=fwd_cache, num_passes=chosen_depth)
+                    )
+                    comp_h_det = hidden_det[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
+                    mx.eval(comp_h_det)
+                    del hidden_det, fwd_cache
+
+                    loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
+                        comp_h_det,
+                        head_weight,
+                        comp_ids,
+                        old_lps,
+                        traj.advantage,
+                        loss_mask=mask_arr,
+                        chunk_size=config.logprob_chunk_size,
+                        clip_low=config.clip_low,
+                        clip_high=config.clip_high,
+                        tis_max_ratio=config.tis_max_ratio,
+                        mis_ratio_min=config.mis_ratio_min,
+                        mis_ratio_max=config.mis_ratio_max,
+                        mis_seq_ratio_max=config.mis_seq_ratio_max,
+                        loss_scale=traj_weight,
+                        compute_weight_grad=head_trainable,
+                    )
+                    del comp_h_det
+
+                    if m_t["seq_mis_rejected"] < 0.5:
+                        if head_trainable and grad_w is not None:
+                            acc_head_grad = (
+                                grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                            )
+                            mx.eval(acc_head_grad)
+                            del grad_w
+
+                        _, grads = backbone_vg(
+                            lm,
+                            full_ids,
+                            prompt_len,
+                            comp_len,
+                            grad_h,
+                            chosen_depth,
+                        )
+                        if acc_grads is None:
+                            acc_grads = grads
+                        else:
+                            acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
+                        mx.eval(acc_grads)
+                        del grads
+                    else:
+                        del grad_w
+                    del grad_h
+                    mx.clear_cache()
+
+                    total_loss += loss_val
+                    sum_clip += m_t["clip_frac"] * trainable_n
+                    sum_kl += m_t["approx_kl"] * trainable_n
+                    sum_ratio += m_t["ratio_mean"] * trainable_n
+
+        # Decoupled AdaptiveDepthRouter update: uniform weight per trajectory, zero token-length bias,
+        # and zero sidecar forgetting on easy tasks where all depths succeed.
+        depth_loss_val = 0.0
+        if router_items and lm.depth_router is not None:
+            anchor_cache: dict[tuple[int, ...], mx.array] = {}
+
+            def _router_pg_loss(
+                r: AdaptiveDepthRouter, anc: mx.array, d_idx: int, adv: float, w: float
+            ) -> mx.array:
+                logits = r.logits_from_anchor(anc)[0]
+                log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                probs = mx.exp(log_probs)
+                entropy = -mx.sum(probs * log_probs)
+                return (
+                    self.depth_loss_weight
+                    * float(w)
+                    * (-float(adv) * log_probs[d_idx] - self.depth_entropy_coef * entropy)
+                )
+
+            router_vg = nn.value_and_grad(lm.depth_router, _router_pg_loss)
+            acc_router_grads: Any = None
+            r_weight = 1.0 / len(router_items)
+            for traj, chosen_depth, depth_adv in router_items:
+                pkey = tuple(traj.prompt_tokens)
+                anc = anchor_cache.get(pkey)
+                if anc is None:
+                    p_cache = lm.make_cache()
+                    p_ids = mx.array([traj.prompt_tokens], dtype=mx.int32)
+                    anc_raw, _, _, _ = lm.model.forward_prelude(p_ids, cache=p_cache)
+                    anc = mx.stop_gradient(anc_raw)
+                    mx.eval(anc)
+                    del p_cache, anc_raw
+                    anchor_cache[pkey] = anc
+                d_idx = lm.depth_router.depths.index(int(chosen_depth))
+                d_loss, r_grads = router_vg(lm.depth_router, anc, d_idx, depth_adv, r_weight)
+                mx.eval(d_loss, r_grads)
+                depth_loss_val += float(d_loss.item())
+                acc_router_grads = (
+                    r_grads
+                    if acc_router_grads is None
+                    else tree_map(lambda a, b: a + b, acc_router_grads, r_grads)
+                )
+            del anchor_cache
+            if acc_router_grads is not None:
+                if acc_grads is None:
+                    acc_grads = {"depth_router": acc_router_grads}
+                else:
+                    acc_grads["depth_router"] = acc_router_grads
+                mx.eval(acc_grads)
+                del acc_router_grads
+            total_loss += depth_loss_val
 
         if acc_grads is None and acc_head_grad is None:
             grad_norm = 0.0
@@ -957,11 +1003,13 @@ class LoopedQwen4Learner(Learner):
 
         return total_loss, {
             "active_trajs": float(len(prepared)),
+            "router_trajs": float(len(router_items)),
+            "depth_loss": float(depth_loss_val),
             "grad_norm": float(grad_norm),
             "clip_frac": sum_clip / max(1, total_active_tokens),
             "ratio_mean": sum_ratio / max(1, total_active_tokens),
             "approx_kl": sum_kl / max(1, total_active_tokens),
-            "mean_depth": sum_depth / max(1, len(prepared)),
+            "mean_depth": sum_depth / max(1, len(prepared)) if prepared else 0.0,
         }
 
     def get_weights(self) -> object:
