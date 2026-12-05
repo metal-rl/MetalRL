@@ -549,9 +549,15 @@ class Qwen4FullParamLearner(Learner):
         total_loss = 0.0
         sum_clip = 0.0
         sum_tis = 0.0
+        sum_mis = 0.0
+        sum_seq_reject = 0.0
         sum_ratio = 0.0
         sum_kl = 0.0
+        sum_abs_diff = 0.0
+        min_ratio = float("inf")
         max_ratio = 0.0
+        max_abs_diff = 0.0
+        max_seq_geo_ratio = 0.0
 
         with _differentiable_qwen4(lm):
             for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
@@ -588,58 +594,80 @@ class Qwen4FullParamLearner(Learner):
                     clip_low=config.clip_low,
                     clip_high=config.clip_high,
                     tis_max_ratio=config.tis_max_ratio,
+                    mis_ratio_min=config.mis_ratio_min,
+                    mis_ratio_max=config.mis_ratio_max,
+                    mis_seq_ratio_max=config.mis_seq_ratio_max,
                     loss_scale=traj_weight,
                     compute_weight_grad=head_trainable,
                 )
                 del comp_h_det
 
-                if head_trainable and grad_w is not None:
-                    acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
-                    mx.eval(acc_head_grad)
-                    del grad_w
+                if m_t["seq_mis_rejected"] < 0.5:
+                    if head_trainable and grad_w is not None:
+                        acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                        mx.eval(acc_head_grad)
+                        del grad_w
 
-                # Stage 2: Backpropagate `grad_h` through the backbone
-                _, grads = backbone_vg(lm, full_ids, prompt_len, comp_len, grad_h)
-                if acc_grads is None:
-                    acc_grads = grads
+                    # Stage 2: Backpropagate `grad_h` through the backbone
+                    _, grads = backbone_vg(lm, full_ids, prompt_len, comp_len, grad_h)
+                    if acc_grads is None:
+                        acc_grads = grads
+                    else:
+                        acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
+
+                    mx.eval(acc_grads)
+                    del grads
                 else:
-                    acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
-
-                mx.eval(acc_grads)
-                del grads, grad_h
+                    del grad_w
+                del grad_h
                 mx.clear_cache()
 
                 total_loss += loss_val
                 sum_clip += m_t["clip_frac"] * trainable_n
                 sum_tis += m_t["tis_clip_frac"] * trainable_n
+                sum_mis += m_t["mis_mask_frac"] * trainable_n
+                sum_seq_reject += m_t["seq_mis_rejected"]
                 sum_ratio += m_t["ratio_mean"] * trainable_n
                 sum_kl += m_t["approx_kl"] * trainable_n
+                sum_abs_diff += m_t["logp_abs_diff_mean"] * trainable_n
+                min_ratio = min(min_ratio, m_t["ratio_min"])
                 max_ratio = max(max_ratio, m_t["ratio_max"])
+                max_abs_diff = max(max_abs_diff, m_t["logp_abs_diff_max"])
+                max_seq_geo_ratio = max(max_seq_geo_ratio, m_t["seq_geo_ratio"])
 
-        if head_trainable and acc_head_grad is not None:
-            if tied:
-                emb_g = acc_grads["model"]["embed_tokens"]["weight"]
-                acc_grads["model"]["embed_tokens"]["weight"] = emb_g + acc_head_grad
-            else:
-                acc_grads["lm_head"] = {"weight": acc_head_grad}
+        if acc_grads is None and acc_head_grad is None:
+            grad_norm = 0.0
+        else:
+            if head_trainable and acc_head_grad is not None and acc_grads is not None:
+                if tied:
+                    emb_g = acc_grads["model"]["embed_tokens"]["weight"]
+                    acc_grads["model"]["embed_tokens"]["weight"] = emb_g + acc_head_grad
+                else:
+                    acc_grads["lm_head"] = {"weight": acc_head_grad}
 
-        if dist.is_distributed:
-            acc_grads = tree_map(lambda g: dist.all_mean(g), acc_grads)
+            if dist.is_distributed:
+                acc_grads = tree_map(lambda g: dist.all_mean(g), acc_grads)
 
-        grad_norm = self.optimizer.update(lm, acc_grads)
-        del acc_grads, acc_head_grad
-        gc.collect()
-        mx.eval(lm.parameters())
-        mx.synchronize()
-        mx.clear_cache()
+            grad_norm = self.optimizer.update(lm, acc_grads)
+            del acc_grads, acc_head_grad
+            gc.collect()
+            mx.eval(lm.parameters())
+            mx.synchronize()
+            mx.clear_cache()
 
         metrics = {
             "active_trajs": float(len(prepared)),
             "grad_norm": float(grad_norm),
             "clip_frac": sum_clip / max(1, total_active_tokens),
             "tis_clip_frac": sum_tis / max(1, total_active_tokens),
+            "mis_mask_frac": sum_mis / max(1, total_active_tokens),
+            "seq_mis_reject_frac": sum_seq_reject / max(1, len(prepared)),
             "ratio_mean": sum_ratio / max(1, total_active_tokens),
+            "ratio_min": 1.0 if min_ratio == float("inf") else float(min_ratio),
             "ratio_max": float(max_ratio),
+            "seq_geo_ratio_max": float(max_seq_geo_ratio),
+            "logp_abs_diff_mean": sum_abs_diff / max(1, total_active_tokens),
+            "logp_abs_diff_max": float(max_abs_diff),
             "approx_kl": sum_kl / max(1, total_active_tokens),
         }
         return total_loss, metrics

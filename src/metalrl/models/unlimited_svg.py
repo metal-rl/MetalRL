@@ -238,6 +238,8 @@ class UnlimitedSVGLearner(Learner):
                 clip_low=config.clip_low,
                 clip_high=config.clip_high,
                 tis_max_ratio=config.tis_max_ratio,
+                mis_ratio_min=config.mis_ratio_min,
+                mis_ratio_max=config.mis_ratio_max,
                 kl_beta=config.kl_beta,
             )
 

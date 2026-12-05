@@ -265,6 +265,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override sandbox runtime",
     )
     parser.add_argument("--steps", type=int, default=None, help="Override num_steps")
+    parser.add_argument(
+        "--max-batch-size", type=int, default=None, help="Override rollout max_batch_size"
+    )
+    parser.add_argument(
+        "--micro-batch-size", type=int, default=None, help="Override learner micro_batch_size"
+    )
     parser.add_argument("--dequantize-experts", action="store_true")
     parser.add_argument("--no-kv-reuse", action="store_true")
     parser.add_argument("--output", default=None, help="Output JSON path")
@@ -304,6 +310,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.env.runtime = args.runtime
     if args.steps is not None:
         cfg.num_steps = args.steps
+    if args.max_batch_size is not None:
+        cfg.rollout.max_batch_size = args.max_batch_size
+    if args.micro_batch_size is not None:
+        cfg.micro_batch_size = args.micro_batch_size
     cfg.validate()
 
     print(f"Running benchmark `{benchmark_id}` ({model_family} | {workload}) ...")

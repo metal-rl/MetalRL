@@ -292,26 +292,38 @@ class MLXTurnGenerator(TurnGenerator):
                 )
                 continue
 
-            # 1. Incremental per-episode prefill (only new delta tokens on Turn 2+)
+            # 1. Incremental per-episode prefill (deduplicate identical Turn-1 prompts!)
             ep_caches: list[Any] = []
             ep_cached_lens: list[int] = []
             logits_list: list[mx.array] = []
+            shared_turn1: dict[tuple[int, ...], tuple[Any, mx.array]] = {}
             for req in chunk_reqs:
                 slot = self._episode_caches.pop(req.episode_id, None)
                 full_len = len(req.full_tokens)
                 if slot is not None and 0 < slot.cached_len < full_len:
                     c = slot.cache
                     in_toks = req.full_tokens[slot.cached_len :]
+                    input_ids = mx.array([in_toks], dtype=mx.int32)
+                    nl = prefill_tokens(
+                        lm, input_ids, c, prefill_chunk_size=config.prefill_chunk_size
+                    )
                 else:
-                    c = self._make_cache(lm)
-                    in_toks = req.full_tokens
-                input_ids = mx.array([in_toks], dtype=mx.int32)
-                nl = prefill_tokens(
-                    lm, input_ids, c, prefill_chunk_size=config.prefill_chunk_size
-                )
+                    key = tuple(req.full_tokens)
+                    cached_pair = shared_turn1.get(key)
+                    if cached_pair is not None:
+                        c, nl = cached_pair
+                    else:
+                        c = self._make_cache(lm)
+                        input_ids = mx.array([req.full_tokens], dtype=mx.int32)
+                        nl = prefill_tokens(
+                            lm, input_ids, c, prefill_chunk_size=config.prefill_chunk_size
+                        )
+                        if self._can_merge_caches([c]):
+                            shared_turn1[key] = (c, nl)
                 ep_caches.append(c)
                 ep_cached_lens.append(full_len)
                 logits_list.append(nl)
+            del shared_turn1
 
             if not self._can_merge_caches(ep_caches):
                 # Restore caches and fall back cleanly if model cache lacks merge/extract/filter.

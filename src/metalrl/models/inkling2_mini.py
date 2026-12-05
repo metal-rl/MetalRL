@@ -30,6 +30,9 @@ from metalrl.optim import HybridMuonAdamW
 from metalrl.rollout import RolloutEngine
 from metalrl.rollout.decoding import (
     async_decode_batch,
+    async_decode_batch_shrinking,
+    can_merge_caches,
+    merge_layer_caches,
     prefill_tokens,
     slice_trajectory_for_training,
 )
@@ -204,26 +207,113 @@ class Inkling2MiniRolloutEngine(RolloutEngine):
     ) -> list[Trajectory]:
         lm = self.model.language_model
         lm.eval()
-        trajectories: list[Trajectory] = []
         g = config.group_size
-        max_b = config.max_batch_size if config.max_batch_size is not None else g
+        if not prompts or g <= 0:
+            return []
+
         active_stops = tuple(
             dict.fromkeys((*self.stop_strings, *(s.lower() for s in config.stop_strings)))
         )
 
+        # Prefill each unique prompt ONCE (B=1) and expand across `group_size`, then merge
+        # across prompts into cross-prompt batches of up to `max_batch_size` with dynamic
+        # shrinking (`filter`) as sequences finish.
+        total_slots = len(prompts) * g
+        max_b = config.max_batch_size if config.max_batch_size is not None else total_slots
+
+        prompt_caches: list[Any] = []
+        prompt_logits: list[mx.array | None] = []
+        prompt_max_new: list[int] = []
         for prompt in prompts:
-            prompt_ids = mx.array([prompt.prompt_tokens], dtype=mx.int32)
             eff_max_new = config.max_new_tokens
             if config.max_total_tokens is not None:
                 eff_max_new = min(
                     eff_max_new, max(0, config.max_total_tokens - len(prompt.prompt_tokens))
                 )
+            prompt_max_new.append(eff_max_new)
+            if eff_max_new == 0:
+                prompt_caches.append(None)
+                prompt_logits.append(None)
+                continue
+            p_ids = mx.array([prompt.prompt_tokens], dtype=mx.int32)
+            p_cache = lm.make_cache()
+            p_logits = prefill_tokens(
+                lm, p_ids, p_cache, prefill_chunk_size=config.prefill_chunk_size
+            )
+            prompt_caches.append(p_cache)
+            prompt_logits.append(p_logits)
 
+        can_cross_batch = any(c is not None for c in prompt_caches) and can_merge_caches(
+            [c for c in prompt_caches if c is not None]
+        )
+
+        trajectories: list[Trajectory | None] = [None] * total_slots
+        if can_cross_batch:
+            # Build flat slot list (prompt_idx, slot_idx)
+            active_slots: list[tuple[int, int]] = []
+            for p_idx, prompt in enumerate(prompts):
+                for g_idx in range(g):
+                    slot_idx = p_idx * g + g_idx
+                    if prompt_max_new[p_idx] == 0:
+                        trajectories[slot_idx] = Trajectory(
+                            prompt_id=prompt.prompt_id,
+                            prompt_tokens=prompt.prompt_tokens,
+                            completion_tokens=[],
+                            completion_text="",
+                            old_logprobs=[],
+                            finished=False,
+                            truncated=True,
+                        )
+                    else:
+                        active_slots.append((p_idx, slot_idx))
+
+            for b_start in range(0, len(active_slots), max_b):
+                chunk = active_slots[b_start : b_start + max_b]
+                chunk_caches = [prompt_caches[p_idx] for p_idx, _ in chunk]
+                chunk_logits = [prompt_logits[p_idx] for p_idx, _ in chunk]
+                chunk_max_new = [prompt_max_new[p_idx] for p_idx, _ in chunk]
+
+                batch_cache = merge_layer_caches(chunk_caches)
+                next_logits = mx.concatenate(chunk_logits, axis=0)
+                comp_tokens, comp_lps, finished = async_decode_batch_shrinking(
+                    lm,
+                    next_logits,
+                    batch_cache,
+                    max_new_tokens_per_item=chunk_max_new,
+                    temperature=config.temperature,
+                    top_p=config.top_p,
+                    tokenizer=self.tokenizer,
+                    eos_token_ids=self.eos_token_ids,
+                    stop_strings=active_stops,
+                )
+                del batch_cache, next_logits
+                for local_i, (p_idx, slot_idx) in enumerate(chunk):
+                    prompt = prompts[p_idx]
+                    text = self.tokenizer.decode(comp_tokens[local_i], skip_special_tokens=True)
+                    trajectories[slot_idx] = Trajectory(
+                        prompt_id=prompt.prompt_id,
+                        prompt_tokens=prompt.prompt_tokens,
+                        completion_tokens=comp_tokens[local_i],
+                        completion_text=text,
+                        old_logprobs=comp_lps[local_i],
+                        finished=finished[local_i],
+                        truncated=not finished[local_i],
+                    )
+
+            del prompt_caches, prompt_logits
+            return [t for t in trajectories if t is not None]
+
+        # Fallback path if cache implementation does not support merge/filter.
+        del prompt_caches, prompt_logits
+        out_trajs: list[Trajectory] = []
+        for p_idx, prompt in enumerate(prompts):
+            prompt_ids = mx.array([prompt.prompt_tokens], dtype=mx.int32)
+            eff_max_new = prompt_max_new[p_idx]
             for batch_start in range(0, g, max_b):
                 cur_b = min(max_b, g - batch_start)
                 if eff_max_new == 0:
                     for _ in range(cur_b):
-                        trajectories.append(
+                        out_trajs.append(
                             Trajectory(
                                 prompt_id=prompt.prompt_id,
                                 prompt_tokens=prompt.prompt_tokens,
@@ -235,7 +325,6 @@ class Inkling2MiniRolloutEngine(RolloutEngine):
                             )
                         )
                     continue
-
                 batched_ids = mx.repeat(prompt_ids, cur_b, axis=0)
                 cache = lm.make_cache()
                 next_logits = prefill_tokens(
@@ -255,7 +344,7 @@ class Inkling2MiniRolloutEngine(RolloutEngine):
                 del cache, next_logits
                 for i in range(cur_b):
                     text = self.tokenizer.decode(comp_tokens[i], skip_special_tokens=True)
-                    trajectories.append(
+                    out_trajs.append(
                         Trajectory(
                             prompt_id=prompt.prompt_id,
                             prompt_tokens=prompt.prompt_tokens,
@@ -266,8 +355,7 @@ class Inkling2MiniRolloutEngine(RolloutEngine):
                             truncated=not finished[i],
                         )
                     )
-
-        return trajectories
+        return out_trajs
 
     def release_cache(self) -> None:
         lm = self.model.language_model
@@ -486,124 +574,277 @@ class Inkling2MiniLearner(Learner):
         total_active_tokens = sum(item[4] for item in prepared)
         lm_head_trainable = "lm_head" in lm.trainable_parameters()
 
-        def _backbone_forward(text_model: nn.Module, full_ids: mx.array) -> mx.array:
+        def _backbone_forward(text_model: nn.Module, batch_ids: mx.array) -> mx.array:
             if config.gradient_checkpointing:
-                return _forward_text_model_checkpointed(text_model, full_ids[None, :])
-            return text_model(full_ids[None, :], cache=None, skip_final_norm=False)
+                return _forward_text_model_checkpointed(text_model, batch_ids)
+            return text_model(batch_ids, cache=None, skip_final_norm=False)
 
-        def _backbone_proxy_loss(
+        def _backbone_proxy_loss_single(
             text_model: nn.Module,
             full_ids: mx.array,
             prompt_len: int,
             comp_len: int,
             grad_h: mx.array,
         ) -> mx.array:
-            hidden = _backbone_forward(text_model, full_ids)
+            hidden = _backbone_forward(text_model, full_ids[None, :])
             comp_hidden = hidden[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
             # Match Inkling2's `_logits_from_norm` dtype normalization before head projection.
             comp_h = comp_hidden.astype(text_model.embed_norm.weight.dtype).astype(mx.float32)
             return mx.sum(comp_h * mx.stop_gradient(grad_h.astype(mx.float32)))
 
-        backbone_vg = nn.value_and_grad(lm.model, _backbone_proxy_loss)
+        def _backbone_proxy_loss_batched(
+            text_model: nn.Module,
+            batch_ids: mx.array,
+            batch_grad_h: mx.array,
+        ) -> mx.array:
+            hidden = _backbone_forward(text_model, batch_ids)
+            h_norm = hidden.astype(text_model.embed_norm.weight.dtype).astype(mx.float32)
+            return mx.sum(h_norm * mx.stop_gradient(batch_grad_h.astype(mx.float32)))
+
+        backbone_vg_single = nn.value_and_grad(lm.model, _backbone_proxy_loss_single)
+        backbone_vg_batched = nn.value_and_grad(lm.model, _backbone_proxy_loss_batched)
+
+        # Sort by sequence length when micro-batching > 1 to minimize causal right-padding.
+        mb_size = max(1, int(config.micro_batch_size))
+        ordered = (
+            sorted(prepared, key=lambda item: len(item[0].prompt_tokens) + len(item[1]))
+            if mb_size > 1 and len(prepared) > 1
+            else prepared
+        )
 
         acc_model_grads: Any = None
         acc_head_grad: mx.array | None = None
         total_loss = 0.0
         sum_clip = 0.0
         sum_tis = 0.0
+        sum_mis = 0.0
+        sum_seq_reject = 0.0
         sum_ratio = 0.0
         sum_kl = 0.0
+        sum_abs_diff = 0.0
+        min_ratio = float("inf")
         max_ratio = 0.0
+        max_abs_diff = 0.0
+        max_seq_geo_ratio = 0.0
+        embed_dtype = lm.model.embed_norm.weight.dtype
 
         with _differentiable_inkling2(lm):
-            for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
-                prompt_len = len(traj.prompt_tokens)
-                comp_len = len(comp_tokens)
-                full_seq = traj.prompt_tokens + comp_tokens[:-1]
-                full_ids = mx.array(full_seq, dtype=mx.int32)
-                comp_ids = mx.array(comp_tokens, dtype=mx.int32)
-                old_lps = mx.array(old_lp_list, dtype=mx.float32)
-                mask_arr = (
-                    mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
-                )
+            for mb_start in range(0, len(ordered), mb_size):
+                chunk = ordered[mb_start : mb_start + mb_size]
 
-                # Weight each trajectory for DAPO token-level vs sequence-level reduction.
-                if config.loss_reduction == "token":
-                    traj_weight = trainable_n / max(1, total_active_tokens)
-                else:
-                    traj_weight = 1.0 / len(prepared)
+                if len(chunk) == 1:
+                    traj, comp_tokens, old_lp_list, mask_list, trainable_n = chunk[0]
+                    prompt_len = len(traj.prompt_tokens)
+                    comp_len = len(comp_tokens)
+                    full_seq = traj.prompt_tokens + comp_tokens[:-1]
+                    full_ids = mx.array(full_seq, dtype=mx.int32)
+                    comp_ids = mx.array(comp_tokens, dtype=mx.int32)
+                    old_lps = mx.array(old_lp_list, dtype=mx.float32)
+                    mask_arr = (
+                        mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
+                    )
+                    traj_weight = (
+                        trainable_n / max(1, total_active_tokens)
+                        if config.loss_reduction == "token"
+                        else 1.0 / len(prepared)
+                    )
 
-                # Stage 1: Detached forward to get hidden states, then O(chunk * V) head backward.
+                    hidden_det = mx.stop_gradient(
+                        lm.model(full_ids[None, :], cache=None, skip_final_norm=False)
+                    )
+                    comp_h_det = hidden_det[
+                        0, prompt_len - 1 : prompt_len - 1 + comp_len, :
+                    ].astype(embed_dtype)
+                    mx.eval(comp_h_det)
+                    del hidden_det
+
+                    loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
+                        comp_h_det,
+                        lm.lm_head.weight,
+                        comp_ids,
+                        old_lps,
+                        traj.advantage,
+                        loss_mask=mask_arr,
+                        chunk_size=config.logprob_chunk_size,
+                        softcap=softcap,
+                        unpadded_vocab_size=unpadded_vocab,
+                        promote_head_f32=True,
+                        clip_low=config.clip_low,
+                        clip_high=config.clip_high,
+                        tis_max_ratio=config.tis_max_ratio,
+                        mis_ratio_min=config.mis_ratio_min,
+                        mis_ratio_max=config.mis_ratio_max,
+                        mis_seq_ratio_max=config.mis_seq_ratio_max,
+                        loss_scale=traj_weight,
+                        compute_weight_grad=lm_head_trainable,
+                    )
+                    del comp_h_det
+
+                    if m_t["seq_mis_rejected"] < 0.5:
+                        if lm_head_trainable and grad_w is not None:
+                            acc_head_grad = (
+                                grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                            )
+                            mx.eval(acc_head_grad)
+                            del grad_w
+
+                        _, model_grads = backbone_vg_single(
+                            lm.model, full_ids, prompt_len, comp_len, grad_h
+                        )
+                        if acc_model_grads is None:
+                            acc_model_grads = model_grads
+                        else:
+                            acc_model_grads = tree_map(
+                                lambda a, b: a + b, acc_model_grads, model_grads
+                            )
+                        mx.eval(acc_model_grads)
+                        del model_grads
+                    else:
+                        del grad_w
+                    del grad_h
+
+                    total_loss += loss_val
+                    sum_clip += m_t["clip_frac"] * trainable_n
+                    sum_tis += m_t["tis_clip_frac"] * trainable_n
+                    sum_mis += m_t["mis_mask_frac"] * trainable_n
+                    sum_seq_reject += m_t["seq_mis_rejected"]
+                    sum_ratio += m_t["ratio_mean"] * trainable_n
+                    sum_kl += m_t["approx_kl"] * trainable_n
+                    sum_abs_diff += m_t["logp_abs_diff_mean"] * trainable_n
+                    min_ratio = min(min_ratio, m_t["ratio_min"])
+                    max_ratio = max(max_ratio, m_t["ratio_max"])
+                    max_abs_diff = max(max_abs_diff, m_t["logp_abs_diff_max"])
+                    max_seq_geo_ratio = max(max_seq_geo_ratio, m_t["seq_geo_ratio"])
+                    continue
+
+                # Micro-batched path (B >= 2): causal right-padding + zero grad_h on pad/prompt.
+                seqs = [t.prompt_tokens + comp[:-1] for t, comp, _, _, _ in chunk]
+                max_len = max(len(s) for s in seqs)
+                padded_seqs = [s + [0] * (max_len - len(s)) for s in seqs]
+                batch_ids = mx.array(padded_seqs, dtype=mx.int32)
+
                 hidden_det = mx.stop_gradient(
-                    lm.model(full_ids[None, :], cache=None, skip_final_norm=False)
-                )
-                comp_h_det = hidden_det[0, prompt_len - 1 : prompt_len - 1 + comp_len, :].astype(
-                    lm.model.embed_norm.weight.dtype
-                )
-                mx.eval(comp_h_det)
+                    lm.model(batch_ids, cache=None, skip_final_norm=False)
+                ).astype(embed_dtype)
+                mx.eval(hidden_det)
+
+                grad_h_rows: list[mx.array] = []
+                any_kept_in_chunk = False
+                for row_i, (traj, comp_tokens, old_lp_list, mask_list, trainable_n) in enumerate(
+                    chunk
+                ):
+                    prompt_len = len(traj.prompt_tokens)
+                    comp_len = len(comp_tokens)
+                    comp_ids = mx.array(comp_tokens, dtype=mx.int32)
+                    old_lps = mx.array(old_lp_list, dtype=mx.float32)
+                    mask_arr = (
+                        mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
+                    )
+                    traj_weight = (
+                        trainable_n / max(1, total_active_tokens)
+                        if config.loss_reduction == "token"
+                        else 1.0 / len(prepared)
+                    )
+
+                    comp_h_det = hidden_det[
+                        row_i, prompt_len - 1 : prompt_len - 1 + comp_len, :
+                    ]
+                    loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
+                        comp_h_det,
+                        lm.lm_head.weight,
+                        comp_ids,
+                        old_lps,
+                        traj.advantage,
+                        loss_mask=mask_arr,
+                        chunk_size=config.logprob_chunk_size,
+                        softcap=softcap,
+                        unpadded_vocab_size=unpadded_vocab,
+                        promote_head_f32=True,
+                        clip_low=config.clip_low,
+                        clip_high=config.clip_high,
+                        tis_max_ratio=config.tis_max_ratio,
+                        mis_ratio_min=config.mis_ratio_min,
+                        mis_ratio_max=config.mis_ratio_max,
+                        mis_seq_ratio_max=config.mis_seq_ratio_max,
+                        loss_scale=traj_weight,
+                        compute_weight_grad=lm_head_trainable,
+                    )
+                    if m_t["seq_mis_rejected"] < 0.5:
+                        any_kept_in_chunk = True
+                        if lm_head_trainable and grad_w is not None:
+                            acc_head_grad = (
+                                grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                            )
+                            mx.eval(acc_head_grad)
+                            del grad_w
+                    else:
+                        del grad_w
+
+                    left_pad = prompt_len - 1
+                    right_pad = max_len - (left_pad + comp_len)
+                    grad_h_rows.append(mx.pad(grad_h, [(left_pad, right_pad), (0, 0)]))
+                    del grad_h
+
+                    total_loss += loss_val
+                    sum_clip += m_t["clip_frac"] * trainable_n
+                    sum_tis += m_t["tis_clip_frac"] * trainable_n
+                    sum_mis += m_t["mis_mask_frac"] * trainable_n
+                    sum_seq_reject += m_t["seq_mis_rejected"]
+                    sum_ratio += m_t["ratio_mean"] * trainable_n
+                    sum_kl += m_t["approx_kl"] * trainable_n
+                    sum_abs_diff += m_t["logp_abs_diff_mean"] * trainable_n
+                    min_ratio = min(min_ratio, m_t["ratio_min"])
+                    max_ratio = max(max_ratio, m_t["ratio_max"])
+                    max_abs_diff = max(max_abs_diff, m_t["logp_abs_diff_max"])
+                    max_seq_geo_ratio = max(max_seq_geo_ratio, m_t["seq_geo_ratio"])
+
                 del hidden_det
+                if any_kept_in_chunk:
+                    batch_grad_h = mx.stack(grad_h_rows, axis=0)
+                    del grad_h_rows
 
-                loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
-                    comp_h_det,
-                    lm.lm_head.weight,
-                    comp_ids,
-                    old_lps,
-                    traj.advantage,
-                    loss_mask=mask_arr,
-                    chunk_size=config.logprob_chunk_size,
-                    softcap=softcap,
-                    unpadded_vocab_size=unpadded_vocab,
-                    promote_head_f32=True,
-                    clip_low=config.clip_low,
-                    clip_high=config.clip_high,
-                    tis_max_ratio=config.tis_max_ratio,
-                    loss_scale=traj_weight,
-                    compute_weight_grad=lm_head_trainable,
-                )
-                del comp_h_det
-
-                if lm_head_trainable and grad_w is not None:
-                    acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
-                    mx.eval(acc_head_grad)
-                    del grad_w
-
-                # Stage 2: Backpropagate `grad_h` through the checkpointed looped backbone.
-                _, model_grads = backbone_vg(lm.model, full_ids, prompt_len, comp_len, grad_h)
-                if acc_model_grads is None:
-                    acc_model_grads = model_grads
+                    _, model_grads = backbone_vg_batched(lm.model, batch_ids, batch_grad_h)
+                    if acc_model_grads is None:
+                        acc_model_grads = model_grads
+                    else:
+                        acc_model_grads = tree_map(lambda a, b: a + b, acc_model_grads, model_grads)
+                    mx.eval(acc_model_grads)
+                    del model_grads, batch_grad_h, batch_ids
                 else:
-                    acc_model_grads = tree_map(lambda a, b: a + b, acc_model_grads, model_grads)
-                mx.eval(acc_model_grads)
-                del model_grads, grad_h
+                    del grad_h_rows, batch_ids
 
-                total_loss += loss_val
-                sum_clip += m_t["clip_frac"] * trainable_n
-                sum_tis += m_t["tis_clip_frac"] * trainable_n
-                sum_ratio += m_t["ratio_mean"] * trainable_n
-                sum_kl += m_t["approx_kl"] * trainable_n
-                max_ratio = max(max_ratio, m_t["ratio_max"])
+        if acc_model_grads is None and acc_head_grad is None:
+            grad_norm = 0.0
+        else:
+            full_grads: dict[str, Any] = {}
+            if acc_model_grads is not None:
+                full_grads["model"] = acc_model_grads
+            if lm_head_trainable and acc_head_grad is not None:
+                full_grads["lm_head"] = {"weight": acc_head_grad}
 
-        full_grads: dict[str, Any] = {"model": acc_model_grads}
-        if lm_head_trainable and acc_head_grad is not None:
-            full_grads["lm_head"] = {"weight": acc_head_grad}
+            if dist.is_distributed:
+                full_grads = tree_map(lambda g: dist.all_mean(g), full_grads)
 
-        if dist.is_distributed:
-            full_grads = tree_map(lambda g: dist.all_mean(g), full_grads)
-
-        grad_norm = self.optimizer.update(lm, full_grads)
-        del full_grads, acc_model_grads, acc_head_grad
-        gc.collect()
-        mx.eval(lm.parameters())
-        mx.synchronize()
-        mx.clear_cache()
+            grad_norm = self.optimizer.update(lm, full_grads)
+            del full_grads, acc_model_grads, acc_head_grad
+            gc.collect()
+            mx.eval(lm.parameters())
+            mx.synchronize()
+            mx.clear_cache()
 
         metrics = {
             "active_trajs": float(len(prepared)),
             "grad_norm": float(grad_norm),
             "clip_frac": sum_clip / max(1, total_active_tokens),
             "tis_clip_frac": sum_tis / max(1, total_active_tokens),
+            "mis_mask_frac": sum_mis / max(1, total_active_tokens),
+            "seq_mis_reject_frac": sum_seq_reject / max(1, len(prepared)),
             "ratio_mean": sum_ratio / max(1, total_active_tokens),
+            "ratio_min": 1.0 if min_ratio == float("inf") else float(min_ratio),
             "ratio_max": float(max_ratio),
+            "seq_geo_ratio_max": float(max_seq_geo_ratio),
+            "logp_abs_diff_mean": sum_abs_diff / max(1, total_active_tokens),
+            "logp_abs_diff_max": float(max_abs_diff),
             "approx_kl": sum_kl / max(1, total_active_tokens),
         }
         return total_loss, metrics

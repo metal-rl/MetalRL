@@ -146,3 +146,70 @@ def test_inkling2_mini_end_to_end_step_and_logprob_consistency(grad_ckpt: bool) 
         assert abs(m.extra["ratio_mean"] - 1.0) < 0.05
         assert m.extra["approx_kl"] < 0.02
         assert m.extra["grad_norm"] > 0.0
+
+
+def test_inkling2_cross_prompt_rollout_and_micro_batch_gradient_equivalence() -> None:
+    from metalrl.distributed import init_distributed
+    from metalrl.types import RolloutBatch
+
+    # 1. Cross-prompt variable-length rollout (B=4 across 2 prompts of lengths 4 and 7)
+    model = _make_tiny_inkling2_loop()
+    cfg = TrainConfig(
+        num_steps=1,
+        micro_batch_size=2,
+        logprob_chunk_size=4,
+        gradient_checkpointing=True,
+        verifier_workers=1,
+        rollout=RolloutConfig(
+            group_size=2, max_batch_size=4, max_new_tokens=6, temperature=1.0, top_p=1.0
+        ),
+        optimizer=OptimizerConfig(
+            muon_lr=1e-3,
+            adamw_lr=5e-4,
+            grad_clip_norm=1.0,
+            state_bits=32,
+            stochastic_rounding=False,
+        ),
+    )
+    rollout = Inkling2MiniRolloutEngine(model, _DummyTokenizer())
+    prompts = [
+        PromptItem(prompt_id="p_short", prompt_text="a", prompt_tokens=[1, 2, 3, 4]),
+        PromptItem(prompt_id="p_long", prompt_text="b", prompt_tokens=[5, 6, 7, 8, 9, 10, 11]),
+    ]
+    trajs = rollout.generate(prompts, cfg.rollout)
+    assert len(trajs) == 4
+    # Assign deterministic non-zero advantages with varying completion lengths
+    for i, tr in enumerate(trajs):
+        tr.advantage = 1.0 if i % 2 == 0 else -1.0
+    # Trim one trajectory to force variable lengths inside the micro-batch!
+    trajs[0].completion_tokens = trajs[0].completion_tokens[:3]
+    trajs[0].old_logprobs = trajs[0].old_logprobs[:3]
+
+    # 2. Exact equivalence between micro_batch_size=1 and micro_batch_size=2
+    batch = RolloutBatch(step=1, trajectories=trajs)
+    dist = init_distributed("auto")
+
+    m1 = _make_tiny_inkling2_loop()
+    l1 = Inkling2MiniLearner(m1, HybridMuonAdamW(cfg.optimizer))
+    cfg1 = TrainConfig(
+        micro_batch_size=1,
+        logprob_chunk_size=4,
+        gradient_checkpointing=True,
+        optimizer=cfg.optimizer,
+    )
+    loss1, met1 = l1.update_with_metrics(batch, cfg1, dist)
+
+    m2 = _make_tiny_inkling2_loop()
+    l2 = Inkling2MiniLearner(m2, HybridMuonAdamW(cfg.optimizer))
+    cfg2 = TrainConfig(
+        micro_batch_size=2,
+        logprob_chunk_size=4,
+        gradient_checkpointing=True,
+        optimizer=cfg.optimizer,
+    )
+    loss2, met2 = l2.update_with_metrics(batch, cfg2, dist)
+
+    assert abs(loss1 - loss2) < 1e-4
+    assert abs(met1["grad_norm"] - met2["grad_norm"]) < 1e-3
+    assert abs(met2["ratio_mean"] - 1.0) < 0.05
+    assert met2["approx_kl"] < 0.02

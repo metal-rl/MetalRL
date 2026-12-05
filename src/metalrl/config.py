@@ -312,6 +312,9 @@ class TrainConfig:
     clip_low: float = 0.2
     clip_high: float = 0.28
     tis_max_ratio: float | None = 2.0
+    mis_ratio_min: float | None = None
+    mis_ratio_max: float | None = None
+    mis_seq_ratio_max: float | None = None
     prompts_per_step: int = 16
     micro_batch_size: int = 1
     logprob_chunk_size: int = 512
@@ -340,6 +343,23 @@ class TrainConfig:
             raise ValueError("clip_low and clip_high must be > 0")
         if self.tis_max_ratio is not None and self.tis_max_ratio <= 0.0:
             raise ValueError(f"tis_max_ratio must be > 0 when set, got {self.tis_max_ratio}")
+        if self.mis_ratio_min is not None and self.mis_ratio_min <= 0.0:
+            raise ValueError(f"mis_ratio_min must be > 0 when set, got {self.mis_ratio_min}")
+        if self.mis_ratio_max is not None and self.mis_ratio_max <= 0.0:
+            raise ValueError(f"mis_ratio_max must be > 0 when set, got {self.mis_ratio_max}")
+        if (
+            self.mis_ratio_min is not None
+            and self.mis_ratio_max is not None
+            and self.mis_ratio_min >= self.mis_ratio_max
+        ):
+            raise ValueError(
+                f"mis_ratio_min ({self.mis_ratio_min}) must be < "
+                f"mis_ratio_max ({self.mis_ratio_max})"
+            )
+        if self.mis_seq_ratio_max is not None and self.mis_seq_ratio_max <= 1.0:
+            raise ValueError(
+                f"mis_seq_ratio_max must be > 1.0 when set, got {self.mis_seq_ratio_max}"
+            )
         if self.prompts_per_step < 1:
             raise ValueError(f"prompts_per_step must be >= 1, got {self.prompts_per_step}")
         if self.micro_batch_size < 1:
@@ -535,6 +555,9 @@ class TrainConfig:
             clip_low=clip_low,
             clip_high=clip_high,
             tis_max_ratio=metal_cfg.get("tis_max_ratio", 2.0),
+            mis_ratio_min=metal_cfg.get("mis_ratio_min"),
+            mis_ratio_max=metal_cfg.get("mis_ratio_max"),
+            mis_seq_ratio_max=metal_cfg.get("mis_seq_ratio_max"),
             prompts_per_step=int(data_cfg.get("train_batch_size", 16)),
             micro_batch_size=int(
                 actor_cfg.get(
@@ -628,6 +651,9 @@ class TrainConfig:
             clip_low=eps_low,
             clip_high=eps_high,
             tis_max_ratio=metal_cfg.get("tis_max_ratio", 2.0),
+            mis_ratio_min=metal_cfg.get("mis_ratio_min"),
+            mis_ratio_max=metal_cfg.get("mis_ratio_max"),
+            mis_seq_ratio_max=metal_cfg.get("mis_seq_ratio_max"),
             prompts_per_step=int(data.get("per_device_train_batch_size", 16)),
             logprob_chunk_size=int(metal_cfg.get("logprob_chunk_size", 512)),
             gradient_checkpointing=bool(data.get("gradient_checkpointing", True)),
@@ -732,6 +758,9 @@ class TrainConfig:
                 "max_total_tokens": self.rollout.max_total_tokens,
                 "max_train_seq_len": self.max_train_seq_len,
                 "tis_max_ratio": self.tis_max_ratio,
+                "mis_ratio_min": self.mis_ratio_min,
+                "mis_ratio_max": self.mis_ratio_max,
+                "mis_seq_ratio_max": self.mis_seq_ratio_max,
                 "verifier_workers": self.verifier_workers,
                 "overlong_penalty": self.rollout.overlong_penalty,
             },

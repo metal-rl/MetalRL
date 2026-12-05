@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import mlx.core as mx
 
 
@@ -82,19 +84,53 @@ def rlvr_policy_loss_with_metrics(
     clip_low: float = 0.2,
     clip_high: float = 0.28,
     tis_max_ratio: float | None = 2.0,
+    mis_ratio_min: float | None = None,
+    mis_ratio_max: float | None = None,
+    rollout_logprobs: mx.array | None = None,
     kl_beta: float = 0.0,
     ref_logprobs: mx.array | None = None,
 ) -> tuple[mx.array, dict[str, mx.array]]:
-    """Clipped surrogate RLVR loss returning `(scalar_loss, diagnostics_dict)`."""
-    log_ratio = new_logprobs.astype(mx.float32) - old_logprobs.astype(mx.float32)
+    """Clipped surrogate RLVR loss returning `(scalar_loss, diagnostics_dict)`.
+
+    Supports:
+    - DAPO asymmetric clipping (`clip_low`, `clip_high`)
+    - Truncated Importance Sampling (`tis_max_ratio`)
+    - Masked Importance Sampling (`mis_ratio_min`, `mis_ratio_max`) that zeroes out
+      outlier tokens whose train-inference ratio falls outside `[mis_ratio_min, mis_ratio_max]`
+    - Optional decoupled 3-policy mode (`rollout_logprobs` != `old_logprobs`)
+    """
+    new_f32 = new_logprobs.astype(mx.float32)
+    old_f32 = old_logprobs.astype(mx.float32)
+    log_ratio = new_f32 - old_f32
     raw_ratio = mx.exp(mx.clip(log_ratio, -20.0, 20.0))
 
-    if tis_max_ratio is not None:
-        tis_clipped = raw_ratio > tis_max_ratio
-        ratio = mx.minimum(raw_ratio, tis_max_ratio)
-    else:
-        tis_clipped = mx.zeros_like(raw_ratio, dtype=mx.bool_)
+    if rollout_logprobs is not None:
+        rollout_f32 = rollout_logprobs.astype(mx.float32)
+        is_log_ratio = old_f32 - rollout_f32
+        raw_is_ratio = mx.exp(mx.clip(is_log_ratio, -20.0, 20.0))
+        if tis_max_ratio is not None:
+            tis_clipped = raw_is_ratio > tis_max_ratio
+            is_weight = mx.stop_gradient(mx.minimum(raw_is_ratio, tis_max_ratio))
+        else:
+            tis_clipped = mx.zeros_like(raw_is_ratio, dtype=mx.bool_)
+            is_weight = mx.stop_gradient(raw_is_ratio)
         ratio = raw_ratio
+    else:
+        is_log_ratio = log_ratio
+        raw_is_ratio = raw_ratio
+        if tis_max_ratio is not None:
+            tis_clipped = raw_ratio > tis_max_ratio
+            ratio = mx.minimum(raw_ratio, tis_max_ratio)
+        else:
+            tis_clipped = mx.zeros_like(raw_ratio, dtype=mx.bool_)
+            ratio = raw_ratio
+        is_weight = None
+
+    mis_masked = mx.zeros_like(raw_is_ratio, dtype=mx.bool_)
+    if mis_ratio_min is not None:
+        mis_masked = mis_masked | (raw_is_ratio < mis_ratio_min)
+    if mis_ratio_max is not None:
+        mis_masked = mis_masked | (raw_is_ratio > mis_ratio_max)
 
     adv = advantages.astype(mx.float32)
     low_bound = 1.0 - clip_low
@@ -103,30 +139,46 @@ def rlvr_policy_loss_with_metrics(
     surr1 = ratio * adv
     surr2 = clipped_ratio * adv
     pg_loss = -mx.minimum(surr1, surr2)
+    if is_weight is not None:
+        pg_loss = pg_loss * is_weight
 
     # Active clipping occurs when the clipped surrogate actually binds the minimum.
     is_clipped = ((adv > 0.0) & (ratio > high_bound)) | ((adv < 0.0) & (ratio < low_bound))
 
-    # Diagnostic KL between current policy and rollout policy (Schulman k3 estimator).
-    neg_log_ratio = mx.clip(-log_ratio, -20.0, 20.0)
-    policy_kl = mx.exp(neg_log_ratio) - neg_log_ratio - 1.0
+    # Diagnostic KL between training policy and rollout behavior policy (Schulman k3 estimator).
+    neg_is_log_ratio = mx.clip(-is_log_ratio, -20.0, 20.0)
+    policy_kl = mx.exp(neg_is_log_ratio) - neg_is_log_ratio - 1.0
 
     if kl_beta > 0.0 and ref_logprobs is not None:
-        kl_diff = ref_logprobs.astype(mx.float32) - new_logprobs.astype(mx.float32)
+        kl_diff = ref_logprobs.astype(mx.float32) - new_f32
         approx_kl = mx.exp(mx.clip(kl_diff, -20.0, 20.0)) - kl_diff - 1.0
         pg_loss = pg_loss + kl_beta * approx_kl
     else:
         approx_kl = policy_kl
 
     mask_f32 = mask.astype(mx.float32)
+    active_bool = mask_f32 > 0.0
+    eff_mask_f32 = mask_f32 * mx.stop_gradient((~mis_masked).astype(mx.float32))
+    has_active = mx.sum(mask_f32) > 0.0
     denom = mx.maximum(mx.sum(mask_f32), 1.0)
-    loss = mx.sum(pg_loss * mask_f32) / denom
+    loss = mx.sum(pg_loss * eff_mask_f32) / denom
+
+    abs_diff = mx.abs(is_log_ratio)
+    inf_arr = mx.array(float("inf"), dtype=mx.float32)
+    ratio_min = mx.where(has_active, mx.min(mx.where(active_bool, raw_is_ratio, inf_arr)), 1.0)
+    ratio_max = mx.where(has_active, mx.max(mx.where(active_bool, raw_is_ratio, 0.0)), 1.0)
+    abs_diff_max = mx.where(has_active, mx.max(mx.where(active_bool, abs_diff, 0.0)), 0.0)
 
     metrics = {
-        "clip_frac": mx.sum(is_clipped.astype(mx.float32) * mask_f32) / denom,
+        "clip_frac": mx.sum(is_clipped.astype(mx.float32) * eff_mask_f32) / denom,
         "tis_clip_frac": mx.sum(tis_clipped.astype(mx.float32) * mask_f32) / denom,
-        "ratio_mean": mx.sum(ratio * mask_f32) / denom,
-        "ratio_max": mx.max(mx.where(mask_f32 > 0, ratio, 0.0)),
+        "mis_mask_frac": mx.sum(mis_masked.astype(mx.float32) * mask_f32) / denom,
+        "ratio_mean": mx.sum(raw_is_ratio * mask_f32) / denom,
+        "ratio_min": ratio_min,
+        "ratio_max": ratio_max,
+        "logp_abs_diff_mean": mx.sum(abs_diff * mask_f32) / denom,
+        "logp_abs_diff_max": abs_diff_max,
+        "log_ratio_mean": mx.sum(is_log_ratio * mask_f32) / denom,
         "approx_kl": mx.sum(approx_kl * mask_f32) / denom,
     }
     return loss, metrics
@@ -141,10 +193,13 @@ def rlvr_policy_loss(
     clip_low: float = 0.2,
     clip_high: float = 0.28,
     tis_max_ratio: float | None = 2.0,
+    mis_ratio_min: float | None = None,
+    mis_ratio_max: float | None = None,
+    rollout_logprobs: mx.array | None = None,
     kl_beta: float = 0.0,
     ref_logprobs: mx.array | None = None,
 ) -> mx.array:
-    """Clipped surrogate RLVR loss supporting DAPO asymmetric clipping and TIS."""
+    """Clipped surrogate RLVR loss supporting DAPO asymmetric clipping, TIS, and MIS."""
     loss, _ = rlvr_policy_loss_with_metrics(
         new_logprobs,
         old_logprobs,
@@ -153,6 +208,9 @@ def rlvr_policy_loss(
         clip_low=clip_low,
         clip_high=clip_high,
         tis_max_ratio=tis_max_ratio,
+        mis_ratio_min=mis_ratio_min,
+        mis_ratio_max=mis_ratio_max,
+        rollout_logprobs=rollout_logprobs,
         kl_beta=kl_beta,
         ref_logprobs=ref_logprobs,
     )
@@ -174,6 +232,10 @@ def chunked_rlvr_head_backward(
     clip_low: float = 0.2,
     clip_high: float = 0.28,
     tis_max_ratio: float | None = 2.0,
+    mis_ratio_min: float | None = None,
+    mis_ratio_max: float | None = None,
+    mis_seq_ratio_max: float | None = None,
+    rollout_lps: mx.array | None = None,
     loss_scale: float = 1.0,
     compute_weight_grad: bool = True,
 ) -> tuple[float, mx.array, mx.array | None, dict[str, float]]:
@@ -190,8 +252,14 @@ def chunked_rlvr_head_backward(
     empty_metrics = {
         "clip_frac": 0.0,
         "tis_clip_frac": 0.0,
+        "mis_mask_frac": 0.0,
+        "seq_mis_rejected": 0.0,
         "ratio_mean": 1.0,
+        "ratio_min": 1.0,
         "ratio_max": 1.0,
+        "seq_geo_ratio": 1.0,
+        "logp_abs_diff_mean": 0.0,
+        "logp_abs_diff_max": 0.0,
         "approx_kl": 0.0,
     }
     if seq_len == 0:
@@ -226,6 +294,7 @@ def chunked_rlvr_head_backward(
         tc: mx.array,
         old_c: mx.array,
         mc: mx.array,
+        rollout_c: mx.array | None,
     ) -> tuple[mx.array, dict[str, mx.array]]:
         if promote_head_f32:
             logits_f32 = hc.astype(mx.float32) @ ww.astype(mx.float32).T
@@ -244,6 +313,9 @@ def chunked_rlvr_head_backward(
             clip_low=clip_low,
             clip_high=clip_high,
             tis_max_ratio=tis_max_ratio,
+            mis_ratio_min=mis_ratio_min,
+            mis_ratio_max=mis_ratio_max,
+            rollout_logprobs=rollout_c,
         )
         weight = (mx.sum(mc) / total_active) * loss_scale
         return c_loss * weight, c_metrics
@@ -256,8 +328,9 @@ def chunked_rlvr_head_backward(
         tc: mx.array,
         old_c: mx.array,
         mc: mx.array,
+        rollout_c: mx.array | None,
     ) -> mx.array:
-        loss, c_metrics = _chunk_loss_and_metrics(hc, ww, tc, old_c, mc)
+        loss, c_metrics = _chunk_loss_and_metrics(hc, ww, tc, old_c, mc, rollout_c)
         last_metrics.clear()
         last_metrics.append({k: mx.stop_gradient(v) for k, v in c_metrics.items()})
         return loss
@@ -272,9 +345,14 @@ def chunked_rlvr_head_backward(
     total_loss = 0.0
     sum_clip = 0.0
     sum_tis = 0.0
+    sum_mis = 0.0
     sum_ratio = 0.0
     sum_kl = 0.0
+    sum_abs_diff = 0.0
+    sum_log_ratio = 0.0
+    min_ratio = float("inf")
     max_ratio = 0.0
+    max_abs_diff = 0.0
 
     for start in range(0, seq_len, chunk_size):
         end = min(start + chunk_size, seq_len)
@@ -293,8 +371,9 @@ def chunked_rlvr_head_backward(
 
         tc = comp_ids[start:end]
         old_c = old_lps[start:end]
+        rollout_c = rollout_lps[start:end] if rollout_lps is not None else None
 
-        l_c, grads_c = chunk_vg(hc, w_eff, tc, old_c, mc)
+        l_c, grads_c = chunk_vg(hc, w_eff, tc, old_c, mc, rollout_c)
         m_c = last_metrics[0]
 
         if compute_weight_grad:
@@ -311,25 +390,51 @@ def chunked_rlvr_head_backward(
         total_loss += float(l_c.item())
         sum_clip += float(m_c["clip_frac"].item()) * c_active
         sum_tis += float(m_c["tis_clip_frac"].item()) * c_active
+        sum_mis += float(m_c["mis_mask_frac"].item()) * c_active
         sum_ratio += float(m_c["ratio_mean"].item()) * c_active
         sum_kl += float(m_c["approx_kl"].item()) * c_active
+        sum_abs_diff += float(m_c["logp_abs_diff_mean"].item()) * c_active
+        sum_log_ratio += float(m_c["log_ratio_mean"].item()) * c_active
+        min_ratio = min(min_ratio, float(m_c["ratio_min"].item()))
         max_ratio = max(max_ratio, float(m_c["ratio_max"].item()))
+        max_abs_diff = max(max_abs_diff, float(m_c["logp_abs_diff_max"].item()))
 
-    grad_h = mx.concatenate(grad_h_parts, axis=0)
-    if compute_weight_grad and grad_w_acc is not None:
-        grad_w: mx.array | None = (
-            mx.pad(grad_w_acc, [(0, v_full - v_eff), (0, 0)]) if v_eff < v_full else grad_w_acc
-        )
-        mx.eval(grad_h, grad_w)
+    seq_mean_log_ratio = sum_log_ratio / total_active
+    seq_geo_ratio = math.exp(max(-20.0, min(20.0, seq_mean_log_ratio)))
+    seq_mis_rejected = 0.0
+    if mis_seq_ratio_max is not None and (
+        seq_geo_ratio > mis_seq_ratio_max or seq_geo_ratio < (1.0 / mis_seq_ratio_max)
+    ):
+        seq_mis_rejected = 1.0
+        total_loss = 0.0
+        grad_h = mx.zeros_like(comp_hidden)
+        grad_w = mx.zeros_like(lm_head_weight) if compute_weight_grad else None
+        if grad_w is not None:
+            mx.eval(grad_h, grad_w)
+        else:
+            mx.eval(grad_h)
     else:
-        grad_w = None
-        mx.eval(grad_h)
+        grad_h = mx.concatenate(grad_h_parts, axis=0)
+        if compute_weight_grad and grad_w_acc is not None:
+            grad_w = (
+                mx.pad(grad_w_acc, [(0, v_full - v_eff), (0, 0)]) if v_eff < v_full else grad_w_acc
+            )
+            mx.eval(grad_h, grad_w)
+        else:
+            grad_w = None
+            mx.eval(grad_h)
 
     metrics = {
         "clip_frac": sum_clip / total_active,
         "tis_clip_frac": sum_tis / total_active,
+        "mis_mask_frac": sum_mis / total_active,
+        "seq_mis_rejected": seq_mis_rejected,
         "ratio_mean": sum_ratio / total_active,
+        "ratio_min": 1.0 if min_ratio == float("inf") else min_ratio,
         "ratio_max": max_ratio,
+        "seq_geo_ratio": seq_geo_ratio,
+        "logp_abs_diff_mean": sum_abs_diff / total_active,
+        "logp_abs_diff_max": max_abs_diff,
         "approx_kl": sum_kl / total_active,
     }
     return total_loss, grad_h, grad_w, metrics
