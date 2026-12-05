@@ -48,6 +48,15 @@ MetalRL 初期聚焦于两款新一代稀疏 MoE 架构在 Apple Silicon 上的�
 | **Inkling-2-Mini** | 26.4B 循环 MoE（24 物理层 / 48 次循环遍历、128 专家、原生 NVFP4 + MXFP8） | 原生混合精度骨干 RLVR（峰值 ~41 GB，48 GB+ Mac 可跑）或 `--dequantize-experts` 全参 26B RLVR（128 GB+ Mac） |
 | **Qwen4-35B-A3B** | 35B-A3B 混合 GDN + QSA + 256 专家 MoE + PLE | 全参 35B RLVR + 0 显存 `mmap` N-gram 卸载 + 8-bit Muon（256 GB Mac） |
 
+### 我手上的 Mac 能跑什么？
+
+| 统一内存 | 支持的训练任务 | 峰值显存 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **48 GB – 64 GB** | **Inkling-2-Mini**（26.4B 循环 MoE）原生混合精度 RLVR | ~41.3 GB | Countdown 24 步 DAPO 实测显存全程锁死 |
+| **128 GB – 192 GB** | **Inkling-2-Mini** 全参数 26B MoE RLVR | ~90–120 GB | 启动时追加 `--dequantize-experts` |
+| **256 GB+** | **Qwen4-35B-A3B** 全参数 35B RLVR | <256 GB | 41 GB PLE 表走 0 显存 `mmap` 卸载 + 8-bit Muon |
+| **多台 Mac（雷雳 5）** | 多机数据并行 / Rollout 与 Learner 分离 | 线性扩展 | 路线图中：基于 Thunderbolt RDMA（`JACCL`） |
+
 ## 快速开始
 
 环境要求：Apple Silicon Mac（macOS）、Python 3.11–3.13、[uv](https://docs.astral.sh/uv/)。
