@@ -47,11 +47,57 @@ _ANSWER_LINE_RE = re.compile(r"(?:^|\n)\s*(?:final\s+)?answer\s*[:：]\s*(.+)", 
 BUCKET_MAX_TOKENS: dict[str, int] = {
     "dapo_math_hard": 2048,
     "aime25": 2048,
+    "aime25_finals": 2048,
     "countdown_hard": 768,
     "gsm8k": 768,
     "terminal": 512,
     "simple_cli": 128,
 }
+
+
+def _compute_gibbs_target(
+    raw_scores: list[float],
+    depths: list[int],
+    bucket: str,
+    *,
+    depth_penalty: float,
+    tau: float = 0.08,
+    eps_smooth: float = 0.03,
+) -> tuple[list[float], list[float] | None, float]:
+    """Compute conditional compute-discounted rewards and bounded Gibbs-KL target distribution q*.
+
+    Returns `(eff_rewards, target_probs_or_None, sample_weight)`:
+      - When all depths fail (`max(raw_scores) == 0`), returns `target_probs = None` (zero router update).
+      - When `T>1` beats `T=1`, assigns `sample_weight = 2.5` so depth-beneficial hard prompts are never
+        drowned out by easy `T=1` ties.
+      - When a hard bucket happens to tie `[1, 1, 1]`, applies mild `sample_weight = 0.35`; easy anchors
+        (`simple_cli`) apply full `1.0` weight toward `T=1`.
+    """
+    import math
+
+    eff_r = [
+        (float(s) - depth_penalty * ((d - 1) / 2.0)) if s > 0.0 else 0.0
+        for s, d in zip(raw_scores, depths, strict=True)
+    ]
+    if max(raw_scores) <= 0.0:
+        return eff_r, None, 0.0
+
+    m = max(eff_r)
+    exps = [math.exp((r - m) / tau) for r in eff_r]
+    z = sum(exps)
+    k = len(depths)
+    q = [(1.0 - eps_smooth) * (e / z) + (eps_smooth / k) for e in exps]
+
+    if max(raw_scores[1:]) > raw_scores[0]:
+        sample_w = 2.5
+    elif bucket == "simple_cli":
+        sample_w = 1.0
+    elif raw_scores[0] > max(raw_scores[1:]):
+        sample_w = 1.0
+    else:
+        # All-correct tie on a hard bucket: gentle efficiency nudge without overriding domain features
+        sample_w = 0.35
+    return eff_r, q, sample_w
 
 
 def _extract_answer_tag(text: str) -> str:
@@ -90,7 +136,7 @@ def _verify_single_turn(row: dict[str, Any], completion: str, cd_verifier: Count
 
     extracted = _extract_answer_tag(completion)
     gold = str(row["answer"]).strip()
-    if bucket in ("dapo_math_hard", "aime25", "gsm8k"):
+    if bucket in ("dapo_math_hard", "aime25", "aime25_finals", "gsm8k"):
         nums = re.findall(r"-?\d+(?:\.\d+)?", extracted.replace(",", ""))
         cand = nums[-1] if nums else extracted
         try:
@@ -332,12 +378,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="/Users/indenscale/.models/Qwen4-35B-A3B")
     parser.add_argument("--sidecar", default="/Users/indenscale/.models/Looped-Qwen4-35B-A3B/mlx/default_t3")
-    parser.add_argument("--data-dir", default="data/adaptive_prod")
-    parser.add_argument("--out-dir", default="runs/adaptive_prod_v1")
-    parser.add_argument("--steps", type=int, default=160)
-    parser.add_argument("--depth-penalty", type=float, default=0.15)
-    parser.add_argument("--save-every", type=int, default=20)
-    parser.add_argument("--eval-every", type=int, default=40)
+    parser.add_argument("--data-dir", default="data/adaptive_prod_v2")
+    parser.add_argument("--out-dir", default="runs/adaptive_prod_v2")
+    parser.add_argument("--steps", type=int, default=150)
+    parser.add_argument("--depth-penalty", type=float, default=0.20)
+    parser.add_argument("--save-every", type=int, default=25)
+    parser.add_argument("--eval-every", type=int, default=30)
+    parser.add_argument("--router-lr", type=float, default=2e-3)
     parser.add_argument("--runtime", choices=["local", "podman"], default="local")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -388,21 +435,29 @@ def main() -> None:
         optimizer=OptimizerConfig(muon_lr=3e-5, adamw_lr=3e-4, state_bits=8, stochastic_rounding=True),
     )
     optimizer = HybridMuonAdamW(train_cfg.optimizer)
-    learner = LoopedQwen4Learner(model, optimizer, depth_loss_weight=1.2, depth_entropy_coef=0.05)
+    learner = LoopedQwen4Learner(
+        model,
+        optimizer,
+        depth_loss_weight=1.0,
+        depth_entropy_coef=0.02,
+        router_lr=args.router_lr,
+        router_weight_decay=1e-2,
+    )
     dist = init_distributed()
 
-    # Balanced weighted schedule: 40% hard competition math, 25% terminal, 15% countdown, 20% easy CLI
+    # High-signal schedule: 40% multi-turn terminal (+22pp depth gain), 30% hard Olympiad math,
+    # 10% hard 4-num countdown, 20% simple_cli (T=1 speed anchor).
     schedule = [
-        "dapo_math_hard",
-        "simple_cli",
         "terminal",
-        "dapo_math_hard",
-        "countdown_hard",
         "simple_cli",
         "dapo_math_hard",
         "terminal",
         "dapo_math_hard",
+        "simple_cli",
+        "terminal",
         "countdown_hard",
+        "dapo_math_hard",
+        "terminal",
     ]
     rng = random.Random(args.seed)
     by_bucket: dict[str, list[dict[str, Any]]] = {}
@@ -486,20 +541,20 @@ def main() -> None:
                     truncated=not fin,
                     metadata={"chosen_depth": chosen_d, "bucket": bucket},
                 )
-            # Conditional compute penalty: only discount compute on CORRECT answers so wrong T=1 NEVER gets positive advantage!
-            depth_cost = args.depth_penalty * ((chosen_d - 1) / 2.0)
-            eff_r = (float(v_score) - depth_cost) if v_score > 0.0 else 0.0
-            traj.reward = eff_r
             raw_scores.append(float(v_score))
-            eff_rewards.append(eff_r)
             trajs.append(traj)
 
-        # Decouple correctness advantage (trains Sidecar) from efficiency-aware depth advantage (trains Router)
+        # Bounded Gibbs-KL target for AdaptiveDepthRouter + pure correctness advantage for Sidecar
+        eff_rewards, q_target, sample_w = _compute_gibbs_target(
+            raw_scores, depths_plan, bucket, depth_penalty=args.depth_penalty
+        )
         mean_raw = sum(raw_scores) / len(raw_scores)
-        mean_eff = sum(eff_rewards) / len(eff_rewards)
         for t, s_val, r_val in zip(trajs, raw_scores, eff_rewards, strict=True):
+            t.reward = r_val
             t.advantage = s_val - mean_raw
-            t.metadata["depth_advantage"] = r_val - mean_eff
+            if q_target is not None:
+                t.metadata["depth_target_probs"] = q_target
+                t.metadata["depth_sample_weight"] = sample_w
 
         batch = RolloutBatch(step=step, trajectories=trajs)
         loss_val, lm_metrics = learner.update_with_metrics(batch, train_cfg, dist)
@@ -512,10 +567,14 @@ def main() -> None:
             "task_id": row["id"],
             "depths": depths_plan,
             "router_probs": [round(p, 3) for p in router_probs],
+            "target_probs": [round(p, 3) for p in q_target] if q_target is not None else None,
+            "sample_w": round(sample_w, 2),
             "raw_scores": raw_scores,
             "eff_rewards": [round(x, 3) for x in eff_rewards],
             "loss": round(float(loss_val), 5),
             "grad_norm": round(float(lm_metrics.get("grad_norm", 0.0)), 4),
+            "sidecar_grad_norm": round(float(lm_metrics.get("sidecar_grad_norm", 0.0)), 4),
+            "router_grad_norm": round(float(lm_metrics.get("router_grad_norm", 0.0)), 4),
             "approx_kl": round(float(lm_metrics.get("approx_kl", 0.0)), 5),
             "peak_vram_gb": round(peak_gb, 2),
             "step_sec": round(step_sec, 1),
@@ -523,9 +582,10 @@ def main() -> None:
         with metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(
-            f"[step {step:03d}/{args.steps}] {bucket:14s} depths={depths_plan} "
-            f"p_router={[round(p,2) for p in router_probs]} scores={raw_scores} "
-            f"grad={rec['grad_norm']:.3f} peak={peak_gb:.2f}GB ({step_sec:.1f}s)",
+            f"[step {step:03d}/{args.steps}] {bucket:14s} p={[round(p,2) for p in router_probs]} "
+            f"q={[round(p,2) for p in q_target] if q_target else None} scores={raw_scores} "
+            f"s_grad={rec['sidecar_grad_norm']:.3f} r_grad={rec['router_grad_norm']:.3f} "
+            f"peak={peak_gb:.2f}GB ({step_sec:.1f}s)",
             flush=True,
         )
 

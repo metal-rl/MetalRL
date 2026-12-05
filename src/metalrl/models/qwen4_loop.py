@@ -18,7 +18,8 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_map
+import mlx.optimizers as mx_optim
+from mlx.utils import tree_flatten, tree_map
 
 from metalrl.config import TrainConfig
 from metalrl.distributed import DistContext
@@ -305,23 +306,30 @@ class AdaptiveDepthRouter(nn.Module):
     def __init__(
         self,
         stream_dim: int = 8192,
-        hidden_dim: int = 64,
+        hidden_dim: int = 256,
         depths: Sequence[int] = (1, 2, 3),
     ) -> None:
         super().__init__()
         self.depths = tuple(int(d) for d in depths)
+        self.hidden_dim = int(hidden_dim)
         self.norm = nn.RMSNorm(stream_dim, eps=RMS_EPS)
         self.fc1 = nn.Linear(stream_dim, hidden_dim, bias=True)
         self.fc2 = nn.Linear(hidden_dim, len(self.depths), bias=True)
-        # Initialize logits near-zero so initial depth distribution is uniform (high exploration)
-        self.fc2.weight = mx.zeros_like(self.fc2.weight)
+        # Small non-zero weight init so fc1 receives prompt-discriminative gradients from Step 1
+        # while keeping initial depth probabilities near-uniform (~[0.33, 0.33, 0.33]).
+        self.fc2.weight = mx.random.normal(self.fc2.weight.shape, dtype=mx.float32) * 0.05
         self.fc2.bias = mx.zeros_like(self.fc2.bias)
 
     def logits_from_anchor(self, anchor: mx.array) -> mx.array:
         """Compute depth logits `[B, len(depths)]` from prelude `anchor` `[B, S, stream_dim]`."""
-        # Pool over last token of prompt/prelude (captures full causal context cleanly)
-        pooled = mx.stop_gradient(anchor[:, -1, :]).astype(mx.float32)
-        h = nn.silu(self.fc1(self.norm(pooled)))
+        # Combine full-prompt mean pooling + causal final token, then L2-normalize to unit sphere
+        # (||pooled||_2 == 1 and ||h||_2 <= 1) so AdamW updates are muP-stable regardless of stream_dim=8192.
+        anc = mx.stop_gradient(anchor).astype(mx.float32)
+        pooled = 0.5 * mx.mean(anc, axis=1) + 0.5 * anc[:, -1, :]
+        pooled = self.norm(pooled)
+        pooled = pooled / (mx.sqrt(mx.sum(pooled * pooled, axis=-1, keepdims=True)) + 1e-6)
+        h = nn.silu(self.fc1(pooled))
+        h = h / (mx.sqrt(mx.sum(h * h, axis=-1, keepdims=True)) + 1e-6)
         return self.fc2(h)
 
     def choose_depth(
@@ -653,7 +661,7 @@ def load_looped_qwen4_35b(
     depth_router = (
         AdaptiveDepthRouter(
             stream_dim=sidecar.cfg.stream_dim,
-            hidden_dim=64,
+            hidden_dim=256,
             depths=tuple(range(1, eff_max_passes + 1)),
         )
         if adaptive_depth
@@ -765,13 +773,21 @@ class LoopedQwen4Learner(Learner):
         model: Any,
         optimizer: HybridMuonAdamW,
         *,
-        depth_loss_weight: float = 0.5,
+        depth_loss_weight: float = 1.0,
         depth_entropy_coef: float = 0.02,
+        router_lr: float = 1e-4,
+        router_weight_decay: float = 1e-2,
     ) -> None:
         self.model = model
         self.optimizer = optimizer
         self.depth_loss_weight = float(depth_loss_weight)
         self.depth_entropy_coef = float(depth_entropy_coef)
+        # Dedicated balanced AdamW optimizer for AdaptiveDepthRouter so prompt features (fc1/fc2.weight)
+        # learn at the exact same rate as fc2.bias and never pollute sidecar optimizer state.
+        self.router_optimizer = mx_optim.AdamW(
+            learning_rate=float(router_lr),
+            weight_decay=float(router_weight_decay),
+        )
 
     def update(self, batch: RolloutBatch, config: TrainConfig, dist: DistContext) -> float:
         loss, _ = self.update_with_metrics(batch, config, dist)
@@ -785,17 +801,22 @@ class LoopedQwen4Learner(Learner):
     ) -> tuple[float, dict[str, float]]:
         lm: LoopedQwen4LanguageModel = self.model.language_model
         prepared: list[tuple[Trajectory, list[int], list[float], list[float] | None, int]] = []
-        router_items: list[tuple[Trajectory, int, float]] = []
+        # Map unique prompt_tokens -> (target_probs, sample_weight) for bounded Gibbs-KL router training
+        router_targets: dict[tuple[int, ...], tuple[list[float], float]] = {}
+        router_pg_items: list[tuple[Trajectory, int, float]] = []
         for t in batch.trajectories:
-            depth_adv = float(t.metadata.get("depth_advantage", t.advantage))
-            chosen_depth = int(t.metadata.get("chosen_depth", lm.active_num_passes))
-            if (
-                lm.depth_router is not None
-                and self.depth_loss_weight > 0.0
-                and t.prompt_tokens
-                and abs(depth_adv) >= 1e-8
-            ):
-                router_items.append((t, chosen_depth, depth_adv))
+            if lm.depth_router is not None and self.depth_loss_weight > 0.0 and t.prompt_tokens:
+                target_probs = t.metadata.get("depth_target_probs")
+                if target_probs is not None:
+                    pkey = tuple(t.prompt_tokens)
+                    if pkey not in router_targets:
+                        w_prompt = float(t.metadata.get("depth_sample_weight", 1.0))
+                        router_targets[pkey] = ([float(p) for p in target_probs], w_prompt)
+                else:
+                    depth_adv = float(t.metadata.get("depth_advantage", t.advantage))
+                    chosen_depth = int(t.metadata.get("chosen_depth", lm.active_num_passes))
+                    if abs(depth_adv) >= 1e-8:
+                        router_pg_items.append((t, chosen_depth, depth_adv))
             if not t.completion_tokens or abs(t.advantage) < 1e-8:
                 continue
             if config.rollout.mask_truncated and t.truncated:
@@ -806,8 +827,13 @@ class LoopedQwen4Learner(Learner):
             if trainable_n > 0:
                 prepared.append((t, comp_t, old_lp_t, mask_t, trainable_n))
 
-        if not prepared and not router_items:
-            return 0.0, {"active_trajs": 0.0, "grad_norm": 0.0}
+        if not prepared and not router_targets and not router_pg_items:
+            return 0.0, {
+                "active_trajs": 0.0,
+                "grad_norm": 0.0,
+                "sidecar_grad_norm": 0.0,
+                "router_grad_norm": 0.0,
+            }
 
         total_active_tokens = sum(item[4] for item in prepared)
         tied = bool(lm.args.tie_word_embeddings)
@@ -929,61 +955,12 @@ class LoopedQwen4Learner(Learner):
                     sum_kl += m_t["approx_kl"] * trainable_n
                     sum_ratio += m_t["ratio_mean"] * trainable_n
 
-        # Decoupled AdaptiveDepthRouter update: uniform weight per trajectory, zero token-length bias,
-        # and zero sidecar forgetting on easy tasks where all depths succeed.
-        depth_loss_val = 0.0
-        if router_items and lm.depth_router is not None:
-            anchor_cache: dict[tuple[int, ...], mx.array] = {}
-
-            def _router_pg_loss(
-                r: AdaptiveDepthRouter, anc: mx.array, d_idx: int, adv: float, w: float
-            ) -> mx.array:
-                logits = r.logits_from_anchor(anc)[0]
-                log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                probs = mx.exp(log_probs)
-                entropy = -mx.sum(probs * log_probs)
-                return (
-                    self.depth_loss_weight
-                    * float(w)
-                    * (-float(adv) * log_probs[d_idx] - self.depth_entropy_coef * entropy)
-                )
-
-            router_vg = nn.value_and_grad(lm.depth_router, _router_pg_loss)
-            acc_router_grads: Any = None
-            r_weight = 1.0 / len(router_items)
-            for traj, chosen_depth, depth_adv in router_items:
-                pkey = tuple(traj.prompt_tokens)
-                anc = anchor_cache.get(pkey)
-                if anc is None:
-                    p_cache = lm.make_cache()
-                    p_ids = mx.array([traj.prompt_tokens], dtype=mx.int32)
-                    anc_raw, _, _, _ = lm.model.forward_prelude(p_ids, cache=p_cache)
-                    anc = mx.stop_gradient(anc_raw)
-                    mx.eval(anc)
-                    del p_cache, anc_raw
-                    anchor_cache[pkey] = anc
-                d_idx = lm.depth_router.depths.index(int(chosen_depth))
-                d_loss, r_grads = router_vg(lm.depth_router, anc, d_idx, depth_adv, r_weight)
-                mx.eval(d_loss, r_grads)
-                depth_loss_val += float(d_loss.item())
-                acc_router_grads = (
-                    r_grads
-                    if acc_router_grads is None
-                    else tree_map(lambda a, b: a + b, acc_router_grads, r_grads)
-                )
-            del anchor_cache
-            if acc_router_grads is not None:
-                if acc_grads is None:
-                    acc_grads = {"depth_router": acc_router_grads}
-                else:
-                    acc_grads["depth_router"] = acc_router_grads
-                mx.eval(acc_grads)
-                del acc_router_grads
-            total_loss += depth_loss_val
-
-        if acc_grads is None and acc_head_grad is None:
-            grad_norm = 0.0
-        else:
+        # 1. Update Sidecar / Backbone via HybridMuonAdamW (purely on correctness advantage)
+        sidecar_grad_norm = 0.0
+        if acc_grads is not None or acc_head_grad is not None:
+            if acc_grads is not None and "depth_router" in acc_grads:
+                # Router is updated independently by self.router_optimizer below
+                acc_grads = {k: v for k, v in acc_grads.items() if k != "depth_router"}
             if head_trainable and acc_head_grad is not None and acc_grads is not None:
                 if tied:
                     emb_g = acc_grads["model"]["base"]["embed_tokens"]["weight"]
@@ -991,21 +968,116 @@ class LoopedQwen4Learner(Learner):
                 else:
                     acc_grads["lm_head"] = {"weight": acc_head_grad}
 
-            if dist.is_distributed:
+            if dist.is_distributed and acc_grads is not None:
                 acc_grads = tree_map(lambda g: dist.all_mean(g), acc_grads)
 
-            grad_norm = self.optimizer.update(lm, acc_grads)
+            if acc_grads:
+                sidecar_grad_norm = float(self.optimizer.update(lm, acc_grads))
             del acc_grads, acc_head_grad
             gc.collect()
-            mx.eval(lm.parameters())
+            mx.eval(lm.model.sidecar.parameters())
             mx.synchronize()
             mx.clear_cache()
 
+        # 2. Update AdaptiveDepthRouter via bounded Gibbs-KL target loss (or fallback expected PG)
+        #    using dedicated balanced AdamW so logits remain strictly bounded and prompt-discriminative.
+        depth_loss_val = 0.0
+        router_grad_norm = 0.0
+        n_router_updates = 0
+        if lm.depth_router is not None and (router_targets or router_pg_items):
+            acc_router_grads: Any = None
+            anchor_cache: dict[tuple[int, ...], mx.array] = {}
+
+            def _get_anchor(pkey: tuple[int, ...]) -> mx.array:
+                anc = anchor_cache.get(pkey)
+                if anc is None:
+                    p_cache = lm.make_cache()
+                    p_ids = mx.array([list(pkey)], dtype=mx.int32)
+                    anc_raw, _, _, _ = lm.model.forward_prelude(p_ids, cache=p_cache)
+                    anc = mx.stop_gradient(anc_raw)
+                    mx.eval(anc)
+                    del p_cache, anc_raw
+                    anchor_cache[pkey] = anc
+                return anc
+
+            if router_targets:
+                def _router_kl_loss(
+                    r: AdaptiveDepthRouter, anc: mx.array, target_q: mx.array, w: float
+                ) -> mx.array:
+                    logits = r.logits_from_anchor(anc)[0]
+                    log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                    # Cross-entropy H(q*, p) -> gradient wrt logits is strictly bounded: p - q* in [-1, 1]
+                    ce = -mx.sum(target_q * log_probs)
+                    return self.depth_loss_weight * float(w) * ce
+
+                router_kl_vg = nn.value_and_grad(lm.depth_router, _router_kl_loss)
+                norm_w = 1.0 / len(router_targets)
+                for pkey, (q_list, sample_w) in router_targets.items():
+                    anc = _get_anchor(pkey)
+                    q_arr = mx.array(q_list, dtype=mx.float32)
+                    d_loss, r_grads = router_kl_vg(lm.depth_router, anc, q_arr, sample_w * norm_w)
+                    mx.eval(d_loss, r_grads)
+                    depth_loss_val += float(d_loss.item())
+                    n_router_updates += 1
+                    acc_router_grads = (
+                        r_grads
+                        if acc_router_grads is None
+                        else tree_map(lambda a, b: a + b, acc_router_grads, r_grads)
+                    )
+            else:
+                def _router_pg_loss(
+                    r: AdaptiveDepthRouter, anc: mx.array, d_idx: int, adv: float, w: float
+                ) -> mx.array:
+                    logits = r.logits_from_anchor(anc)[0]
+                    log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                    probs = mx.exp(log_probs)
+                    entropy = -mx.sum(probs * log_probs)
+                    return (
+                        self.depth_loss_weight
+                        * float(w)
+                        * (-float(adv) * log_probs[d_idx] - self.depth_entropy_coef * entropy)
+                    )
+
+                router_pg_vg = nn.value_and_grad(lm.depth_router, _router_pg_loss)
+                r_weight = 1.0 / len(router_pg_items)
+                for traj, chosen_depth, depth_adv in router_pg_items:
+                    anc = _get_anchor(tuple(traj.prompt_tokens))
+                    d_idx = lm.depth_router.depths.index(int(chosen_depth))
+                    d_loss, r_grads = router_pg_vg(lm.depth_router, anc, d_idx, depth_adv, r_weight)
+                    mx.eval(d_loss, r_grads)
+                    depth_loss_val += float(d_loss.item())
+                    n_router_updates += 1
+                    acc_router_grads = (
+                        r_grads
+                        if acc_router_grads is None
+                        else tree_map(lambda a, b: a + b, acc_router_grads, r_grads)
+                    )
+            del anchor_cache
+
+            if acc_router_grads is not None:
+                if dist.is_distributed:
+                    acc_router_grads = tree_map(lambda g: dist.all_mean(g), acc_router_grads)
+                flat_rg = [g.astype(mx.float32) for _, g in tree_flatten(acc_router_grads)]
+                r_norm_sq = sum(float(mx.sum(g * g).item()) for g in flat_rg)
+                router_grad_norm = r_norm_sq ** 0.5
+                # Clip router grad norm at 1.0 for rock-solid bounded updates
+                if router_grad_norm > 1.0:
+                    scale = 1.0 / (router_grad_norm + 1e-6)
+                    acc_router_grads = tree_map(lambda g: g * scale, acc_router_grads)
+                self.router_optimizer.update(lm.depth_router, acc_router_grads)
+                mx.eval(lm.depth_router.parameters(), self.router_optimizer.state)
+                del acc_router_grads
+                mx.clear_cache()
+            total_loss += depth_loss_val
+
+        combined_grad_norm = (sidecar_grad_norm ** 2 + router_grad_norm ** 2) ** 0.5
         return total_loss, {
             "active_trajs": float(len(prepared)),
-            "router_trajs": float(len(router_items)),
+            "router_trajs": float(n_router_updates),
             "depth_loss": float(depth_loss_val),
-            "grad_norm": float(grad_norm),
+            "grad_norm": float(combined_grad_norm),
+            "sidecar_grad_norm": float(sidecar_grad_norm),
+            "router_grad_norm": float(router_grad_norm),
             "clip_frac": sum_clip / max(1, total_active_tokens),
             "ratio_mean": sum_ratio / max(1, total_active_tokens),
             "approx_kl": sum_kl / max(1, total_active_tokens),
