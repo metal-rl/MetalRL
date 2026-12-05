@@ -19,7 +19,7 @@ class PromptItem:
 
 @dataclass(slots=True)
 class Trajectory:
-    """Single rollout completion paired with logprobs, reward, and group advantage."""
+    """Single rollout completion (single- or multi-turn) with logprobs, mask, reward, advantage."""
 
     prompt_id: str
     prompt_tokens: list[int]
@@ -30,10 +30,29 @@ class Trajectory:
     advantage: float = 0.0
     finished: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
+    loss_mask: list[float] | None = None
+    num_turns: int = 1
+    truncated: bool = False
+    env_reward: float | None = None
+    timing: dict[str, float] = field(default_factory=dict)
 
     @property
     def total_tokens(self) -> int:
         return len(self.prompt_tokens) + len(self.completion_tokens)
+
+    @property
+    def effective_loss_mask(self) -> list[float]:
+        """Per-token policy loss mask aligned with `completion_tokens` (1=assistant, 0=env)."""
+        if self.loss_mask is not None:
+            return self.loss_mask
+        return [1.0] * len(self.completion_tokens)
+
+    @property
+    def trainable_tokens(self) -> int:
+        """Number of assistant tokens that contribute to the RLVR policy gradient."""
+        if self.loss_mask is None:
+            return len(self.completion_tokens)
+        return sum(1 for m in self.loss_mask if m > 0.0)
 
 
 @dataclass(slots=True)
@@ -50,6 +69,22 @@ class RolloutBatch:
     @property
     def total_completion_tokens(self) -> int:
         return sum(len(t.completion_tokens) for t in self.trajectories)
+
+    @property
+    def total_trainable_tokens(self) -> int:
+        return sum(t.trainable_tokens for t in self.trajectories)
+
+    @property
+    def mean_turns(self) -> float:
+        if not self.trajectories:
+            return 0.0
+        return sum(t.num_turns for t in self.trajectories) / len(self.trajectories)
+
+    @property
+    def truncated_frac(self) -> float:
+        if not self.trajectories:
+            return 0.0
+        return sum(1 for t in self.trajectories if t.truncated) / len(self.trajectories)
 
 
 @dataclass(slots=True)

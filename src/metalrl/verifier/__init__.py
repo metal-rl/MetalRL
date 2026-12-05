@@ -1,6 +1,6 @@
 """Verifiable reward interfaces and built-in CPU verifier pools."""
 
-from metalrl.verifier.base import Verifier, VerifierPool
+from metalrl.verifier.base import EnvRewardVerifier, Verifier, VerifierPool
 from metalrl.verifier.countdown import (
     CountdownProblem,
     CountdownVerifier,
@@ -20,6 +20,7 @@ from metalrl.verifier.math import (
 __all__ = [
     "CountdownProblem",
     "CountdownVerifier",
+    "EnvRewardVerifier",
     "MathVerifier",
     "Verifier",
     "VerifierPool",

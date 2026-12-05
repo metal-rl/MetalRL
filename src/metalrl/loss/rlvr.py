@@ -166,6 +166,7 @@ def chunked_rlvr_head_backward(
     old_lps: mx.array,
     advantage: float,
     *,
+    loss_mask: mx.array | None = None,
     chunk_size: int = 128,
     softcap: float | None = None,
     unpadded_vocab_size: int | None = None,
@@ -180,22 +181,40 @@ def chunked_rlvr_head_backward(
 
     Evaluates one sequence chunk at a time outside the backbone autograd graph so MLX
     frees each `[chunk, V]` logits buffer immediately before the next chunk starts.
+    Supports an optional per-token `loss_mask` (e.g. multi-turn rollouts where environment
+    observation tokens have mask 0.0 and assistant tokens have mask 1.0), skipping all-zero
+    chunks completely for zero wasted LM-head compute.
     Returns `(scalar_loss, grad_hidden, grad_lm_head_weight_or_None, metrics_dict)`.
     """
     seq_len = comp_hidden.shape[0]
+    empty_metrics = {
+        "clip_frac": 0.0,
+        "tis_clip_frac": 0.0,
+        "ratio_mean": 1.0,
+        "ratio_max": 1.0,
+        "approx_kl": 0.0,
+    }
     if seq_len == 0:
         return (
             0.0,
             mx.zeros_like(comp_hidden),
             mx.zeros_like(lm_head_weight) if compute_weight_grad else None,
-            {
-                "clip_frac": 0.0,
-                "tis_clip_frac": 0.0,
-                "ratio_mean": 1.0,
-                "ratio_max": 1.0,
-                "approx_kl": 0.0,
-            },
+            empty_metrics,
         )
+
+    if loss_mask is not None:
+        mask_f32 = loss_mask.astype(mx.float32)
+        total_active = float(mx.sum(mask_f32).item())
+        if total_active <= 0.0:
+            return (
+                0.0,
+                mx.zeros_like(comp_hidden),
+                mx.zeros_like(lm_head_weight) if compute_weight_grad else None,
+                empty_metrics,
+            )
+    else:
+        mask_f32 = None
+        total_active = float(seq_len)
 
     v_full, d_dim = lm_head_weight.shape
     v_eff = min(v_full, unpadded_vocab_size) if unpadded_vocab_size is not None else v_full
@@ -206,6 +225,7 @@ def chunked_rlvr_head_backward(
         ww: mx.array,
         tc: mx.array,
         old_c: mx.array,
+        mc: mx.array,
     ) -> tuple[mx.array, dict[str, mx.array]]:
         if promote_head_f32:
             logits_f32 = hc.astype(mx.float32) @ ww.astype(mx.float32).T
@@ -216,23 +236,28 @@ def chunked_rlvr_head_backward(
         lps = logits_f32 - mx.logsumexp(logits_f32, axis=-1, keepdims=True)
         picked = mx.take_along_axis(lps, mx.stop_gradient(tc[:, None]), axis=-1).squeeze(-1)
         adv = mx.full((hc.shape[0],), advantage, dtype=mx.float32)
-        mask = mx.ones((hc.shape[0],), dtype=mx.float32)
         c_loss, c_metrics = rlvr_policy_loss_with_metrics(
             picked,
             old_c,
             adv,
-            mask,
+            mc,
             clip_low=clip_low,
             clip_high=clip_high,
             tis_max_ratio=tis_max_ratio,
         )
-        weight = (hc.shape[0] / seq_len) * loss_scale
+        weight = (mx.sum(mc) / total_active) * loss_scale
         return c_loss * weight, c_metrics
 
     last_metrics: list[dict[str, mx.array]] = []
 
-    def _chunk_loss_only(hc: mx.array, ww: mx.array, tc: mx.array, old_c: mx.array) -> mx.array:
-        loss, c_metrics = _chunk_loss_and_metrics(hc, ww, tc, old_c)
+    def _chunk_loss_only(
+        hc: mx.array,
+        ww: mx.array,
+        tc: mx.array,
+        old_c: mx.array,
+        mc: mx.array,
+    ) -> mx.array:
+        loss, c_metrics = _chunk_loss_and_metrics(hc, ww, tc, old_c, mc)
         last_metrics.clear()
         last_metrics.append({k: mx.stop_gradient(v) for k, v in c_metrics.items()})
         return loss
@@ -255,10 +280,21 @@ def chunked_rlvr_head_backward(
         end = min(start + chunk_size, seq_len)
         c_len = end - start
         hc = mx.stop_gradient(comp_hidden[start:end])
+
+        if mask_f32 is not None:
+            mc = mx.stop_gradient(mask_f32[start:end])
+            c_active = float(mx.sum(mc).item())
+            if c_active <= 0.0:
+                grad_h_parts.append(mx.zeros_like(hc))
+                continue
+        else:
+            mc = mx.ones((c_len,), dtype=mx.float32)
+            c_active = float(c_len)
+
         tc = comp_ids[start:end]
         old_c = old_lps[start:end]
 
-        l_c, grads_c = chunk_vg(hc, w_eff, tc, old_c)
+        l_c, grads_c = chunk_vg(hc, w_eff, tc, old_c, mc)
         m_c = last_metrics[0]
 
         if compute_weight_grad:
@@ -273,10 +309,10 @@ def chunked_rlvr_head_backward(
 
         grad_h_parts.append(gh_c)
         total_loss += float(l_c.item())
-        sum_clip += float(m_c["clip_frac"].item()) * c_len
-        sum_tis += float(m_c["tis_clip_frac"].item()) * c_len
-        sum_ratio += float(m_c["ratio_mean"].item()) * c_len
-        sum_kl += float(m_c["approx_kl"].item()) * c_len
+        sum_clip += float(m_c["clip_frac"].item()) * c_active
+        sum_tis += float(m_c["tis_clip_frac"].item()) * c_active
+        sum_ratio += float(m_c["ratio_mean"].item()) * c_active
+        sum_kl += float(m_c["approx_kl"].item()) * c_active
         max_ratio = max(max_ratio, float(m_c["ratio_max"].item()))
 
     grad_h = mx.concatenate(grad_h_parts, axis=0)
@@ -290,10 +326,10 @@ def chunked_rlvr_head_backward(
         mx.eval(grad_h)
 
     metrics = {
-        "clip_frac": sum_clip / seq_len,
-        "tis_clip_frac": sum_tis / seq_len,
-        "ratio_mean": sum_ratio / seq_len,
+        "clip_frac": sum_clip / total_active,
+        "tis_clip_frac": sum_tis / total_active,
+        "ratio_mean": sum_ratio / total_active,
         "ratio_max": max_ratio,
-        "approx_kl": sum_kl / seq_len,
+        "approx_kl": sum_kl / total_active,
     }
     return total_loss, grad_h, grad_w, metrics

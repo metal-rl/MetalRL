@@ -20,6 +20,7 @@ htmlcov/
 checkpoints/
 outputs/
 logs/
+benchmarks/results/
 wandb/
 *.safetensors
 *.npz

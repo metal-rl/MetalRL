@@ -1,0 +1,63 @@
+# L0 Smoke Benchmark: MiniCPM5-15B-A2.5B on built-in Terminal-Bench tasks (ctx2048, 6 turns)
+data:
+  train_batch_size: 2
+  max_prompt_length: 1664
+  max_response_length: 384
+
+actor_rollout_ref:
+  model:
+    path: openbmb/MiniCPM5-15B-A2.5B
+    enable_gradient_checkpointing: true
+  rollout:
+    n: 4
+    response_length: 384
+    temperature: 0.8
+    top_p: 0.95
+    dtype: bf16
+    multi_turn:
+      enable: true
+      max_assistant_turns: 6
+      max_concurrent_envs: 8
+      turn_timeout_seconds: 30.0
+      episode_timeout_seconds: 180.0
+      env_obs_max_chars: 4096
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    loss_agg_mode: token-mean
+    use_kl_loss: false
+    grad_clip: 1.0
+    optim:
+      lr: 2.0e-6
+
+algorithm:
+  adv_estimator: dapo
+  mask_truncated: false
+
+trainer:
+  total_training_steps: 2
+
+env:
+  env_type: terminal_bench
+  runtime: auto
+  max_concurrent_sandboxes: 8
+  command_timeout_seconds: 30.0
+  verify_timeout_seconds: 60.0
+  cleanup: true
+
+metalrl:
+  muon_lr: 1.0e-5
+  adamw_lr: 2.0e-6
+  state_bits: 8
+  logprob_chunk_size: 128
+  max_batch_size: 4
+  prefill_chunk_size: 1024
+  max_total_tokens: 2048
+  max_train_seq_len: 2048
+  verifier_workers: 4
+  benchmark:
+    benchmark_id: L0_minicpm5_15b_tb_builtin_ctx2048_t6
+    tier: L0
+    model_family: mlx_lm
+    workload: terminal_bench_builtin
+    warmup_steps: 0

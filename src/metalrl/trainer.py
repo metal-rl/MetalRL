@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -54,6 +55,7 @@ class RLVRTrainer:
         dist: DistContext | None = None,
         on_checkpoint: Callable[[int, TrainMetrics], None] | None = None,
     ) -> None:
+        config.validate()
         self.config = config
         self.rollout_engine = rollout_engine
         self.verifier_pool = VerifierPool(verifier, max_workers=config.verifier_workers)
@@ -80,6 +82,12 @@ class RLVRTrainer:
 
         prompts_by_id = {p.prompt_id: p for p in prompts}
         rewards = self.verifier_pool.score_batch(prompts_by_id, trajectories)
+        if self.config.rollout.overlong_penalty != 0.0:
+            penalty = abs(self.config.rollout.overlong_penalty)
+            for i, traj in enumerate(trajectories):
+                if traj.truncated and traj.env_reward is None:
+                    traj.reward = float(traj.reward) - penalty
+                    rewards[i] = traj.reward
         normalize_std = self.config.loss_type != "dr_grpo"
         compute_group_advantages(trajectories, normalize_std=normalize_std)
         t2 = time.perf_counter()
@@ -99,8 +107,41 @@ class RLVRTrainer:
             if batch.num_trajectories > 0
             else 0.0
         )
+        mean_trainable_tokens = (
+            batch.total_trainable_tokens / batch.num_trajectories
+            if batch.num_trajectories > 0
+            else 0.0
+        )
         merged_extra = dict(extra)
         merged_extra.setdefault("zero_adv_frac", zero_adv_frac)
+        merged_extra.setdefault("mean_turns", batch.mean_turns)
+        merged_extra.setdefault("truncated_frac", batch.truncated_frac)
+        merged_extra.setdefault("mean_trainable_tokens", mean_trainable_tokens)
+
+        traj_totals = [
+            float(t.timing["total_seconds"])
+            for t in trajectories
+            if "total_seconds" in t.timing
+        ]
+        if traj_totals:
+            p50 = float(statistics.median(traj_totals))
+            max_t = float(max(traj_totals))
+            merged_extra.setdefault("p50_traj_seconds", p50)
+            merged_extra.setdefault("max_traj_seconds", max_t)
+            merged_extra.setdefault("straggler_ratio", max_t / max(p50, 1e-6))
+            merged_extra.setdefault(
+                "gen_seconds_sum",
+                sum(float(t.timing.get("gen_seconds", 0.0)) for t in trajectories),
+            )
+            merged_extra.setdefault(
+                "env_seconds_sum",
+                sum(float(t.timing.get("env_seconds", 0.0)) for t in trajectories),
+            )
+            merged_extra.setdefault(
+                "env_verify_seconds_sum",
+                sum(float(t.timing.get("verify_seconds", 0.0)) for t in trajectories),
+            )
+
         merged_extra.setdefault("peak_mem_gb", mx.get_peak_memory() / 1e9)
         merged_extra.setdefault("active_mem_gb", mx.get_active_memory() / 1e9)
 

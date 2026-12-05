@@ -99,6 +99,34 @@ _DEQUANT_INT8_BLOCK_SRC = r"""
     out[idx] = T(val);
 """
 
+_BANDED_MASK_VJP_SRC = r"""
+    const int B = cot_shape[0];
+    const int H = cot_shape[1];
+    const int LQ = cot_shape[2];
+    const int S = cot_shape[3];
+    const uint total = (uint)(B * LQ * H * REL_EXTENT);
+    uint idx = thread_position_in_grid.x;
+    if (idx >= total) return;
+    int k = (int)(idx % REL_EXTENT);
+    uint tmp = idx / REL_EXTENT;
+    int h = (int)(tmp % H);
+    tmp /= H;
+    int i = (int)(tmp % LQ);
+    int b = (int)(tmp / LQ);
+    if (SLIDING > 0 && k >= SLIDING) {
+        grad_rl[idx] = 0.0f;
+        return;
+    }
+    int j = i + q_off[0] - k;
+    if (j < 0 || j >= S) {
+        grad_rl[idx] = 0.0f;
+        return;
+    }
+    const size_t cidx = ((size_t)b * (size_t)H + (size_t)h) * (size_t)LQ * (size_t)S
+                      + (size_t)i * (size_t)S + (size_t)j;
+    grad_rl[idx] = float(cot[cidx]);
+"""
+
 _sr_bf16_kernel = mx.fast.metal_kernel(
     name="metalrl_sr_bf16_v1",
     input_names=["x", "seed"],
@@ -125,6 +153,13 @@ _dequant_int8_kernel = mx.fast.metal_kernel(
     input_names=["q_in", "scales"],
     output_names=["out"],
     source=_DEQUANT_INT8_BLOCK_SRC,
+)
+
+_banded_mask_vjp_kernel = mx.fast.metal_kernel(
+    name="metalrl_banded_mask_vjp_v1",
+    input_names=["cot", "q_off"],
+    output_names=["grad_rl"],
+    source=_BANDED_MASK_VJP_SRC,
 )
 
 _HOST_RNG = random.Random(20261204)
@@ -266,8 +301,59 @@ def metal_dequantize_int8_block(
     return flat.reshape(qt.shape).astype(dtype)
 
 
+def metal_banded_mask_vjp_gather(
+    cotangent: mx.array,
+    *,
+    q_offset: int,
+    sliding: int,
+    rel_extent: int,
+) -> mx.array:
+    """Gather band gradients `[B, LQ, H, rel_extent]` (fp32) from mask cotangent `[B, H, LQ, S]`.
+
+    Runs in O(B * H * LQ * rel_extent) with coalesced reads and zero scatter-add atomics,
+    replacing dense O(B * H * LQ * S) `take_along_axis` backward on long sequences.
+    """
+    b_size, n_heads, lq, s_len = (int(d) for d in cotangent.shape)
+    total = b_size * lq * n_heads * rel_extent
+    if total == 0:
+        return mx.zeros((b_size, lq, n_heads, rel_extent), dtype=mx.float32)
+
+    if _can_use_metal():
+        cot_c = mx.contiguous(cotangent)
+        q_off_arr = mx.array([int(q_offset)], dtype=mx.int32)
+        tg = 256
+        grid_x = ((total + tg - 1) // tg) * tg
+        out = _banded_mask_vjp_kernel(
+            inputs=[cot_c, q_off_arr],
+            template=[("REL_EXTENT", int(rel_extent)), ("SLIDING", int(sliding))],
+            grid=(grid_x, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[(b_size, lq, n_heads, rel_extent)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out
+
+    # Pure MLX fallback when Metal GPU is unavailable.
+    cot_f32 = cotangent.astype(mx.float32)
+    qp = mx.arange(lq)[:, None] + int(q_offset)
+    k_idx = mx.arange(rel_extent)[None, :]
+    j_idx = qp - k_idx
+    valid = (j_idx >= 0) & (j_idx < s_len)
+    if sliding > 0:
+        valid = valid & (k_idx < sliding)
+    safe_j = mx.clip(j_idx, 0, max(0, s_len - 1))
+    gathered = mx.take_along_axis(
+        cot_f32,
+        mx.broadcast_to(safe_j[None, None, :, :], (b_size, n_heads, lq, rel_extent)),
+        axis=-1,
+    )
+    gathered = mx.where(valid[None, None, :, :], gathered, mx.array(0.0, dtype=mx.float32))
+    return gathered.transpose(0, 2, 1, 3)
+
+
 __all__ = [
     "QuantizedTensor8Bit",
+    "metal_banded_mask_vjp_gather",
     "metal_dequantize_int8_block",
     "metal_quantize_int8_block",
     "metal_stochastic_round",

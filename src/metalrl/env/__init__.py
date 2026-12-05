@@ -1,0 +1,51 @@
+"""Interactive RL environments and Terminal-Bench integration."""
+
+from metalrl.env.base import (
+    ActionParser,
+    BashTagActionParser,
+    Environment,
+    EnvSession,
+    ParsedAction,
+    StepResult,
+    TRLEnvironmentAdapter,
+)
+from metalrl.env.terminal_bench import (
+    DEFAULT_TERMINAL_SYSTEM_PROMPT,
+    CommandResult,
+    ContainerSandbox,
+    LocalSubprocessSandbox,
+    Sandbox,
+    TerminalBenchEnvironment,
+    TerminalBenchSession,
+    TerminalBenchTask,
+    builtin_terminal_bench_tasks,
+    detect_container_runtime,
+    format_terminal_bench_prompt,
+    load_terminal_bench_task,
+    load_terminal_bench_tasks,
+    tasks_to_prompts,
+)
+
+__all__ = [
+    "ActionParser",
+    "BashTagActionParser",
+    "CommandResult",
+    "ContainerSandbox",
+    "DEFAULT_TERMINAL_SYSTEM_PROMPT",
+    "EnvSession",
+    "Environment",
+    "LocalSubprocessSandbox",
+    "ParsedAction",
+    "Sandbox",
+    "StepResult",
+    "TRLEnvironmentAdapter",
+    "TerminalBenchEnvironment",
+    "TerminalBenchSession",
+    "TerminalBenchTask",
+    "builtin_terminal_bench_tasks",
+    "detect_container_runtime",
+    "format_terminal_bench_prompt",
+    "load_terminal_bench_task",
+    "load_terminal_bench_tasks",
+    "tasks_to_prompts",
+]

@@ -128,3 +128,41 @@ def test_clip_grad_norm_and_checkpoint_roundtrip(tmp_path: Path) -> None:
     assert mx.array_equal(net.proj.weight, net2.proj.weight).item()
     assert set(opt._muon_buf.keys()) == set(opt2._muon_buf.keys())
     assert set(opt._adam_v.keys()) == set(opt2._adam_v.keys())
+
+
+def test_metal_banded_mask_vjp_matches_reference() -> None:
+    import pytest
+
+    pytest.importorskip("mlx_vlm")
+    import mlx_vlm.models.inkling2.language as ink2_lang
+
+    from metalrl.models.inkling2_mini import (
+        _diff_banded_additive_mask,
+        _make_fast_diff_banded_mask,
+    )
+
+    mx.random.seed(21)
+    b, lq, s_len, h, d_rel, rel_extent, sliding = 2, 12, 16, 4, 8, 6, 8
+    q_offset = s_len - lq
+    rel = mx.random.normal((b, lq, h, d_rel)).astype(mx.float32)
+    proj = mx.random.normal((d_rel, rel_extent)).astype(mx.float32)
+    weight = mx.random.normal((b, h, lq, s_len)).astype(mx.float32)
+    shape_ref = mx.zeros((b, 2, s_len, 4), dtype=mx.float32)
+
+    fast_fn = _make_fast_diff_banded_mask(ink2_lang.banded_additive_mask)
+
+    def _ref_loss(r: mx.array, p: mx.array) -> mx.array:
+        m = _diff_banded_additive_mask(r, p, q_offset, s_len, sliding, rel_extent)
+        return mx.sum(mx.where(m > -1e20, m, 0.0) * weight)
+
+    def _fast_loss(r: mx.array, p: mx.array) -> mx.array:
+        m = fast_fn(r, p, q_offset, s_len, sliding, rel_extent, shape_ref=shape_ref)
+        return mx.sum(mx.where(m > -1e20, m, 0.0) * weight)
+
+    l_ref, (gr_ref, gp_ref) = mx.value_and_grad(_ref_loss, argnums=(0, 1))(rel, proj)
+    l_fast, (gr_fast, gp_fast) = mx.value_and_grad(_fast_loss, argnums=(0, 1))(rel, proj)
+    mx.eval(l_ref, gr_ref, gp_ref, l_fast, gr_fast, gp_fast)
+
+    assert abs(float(l_ref.item()) - float(l_fast.item())) < 0.1
+    assert mx.allclose(gr_ref, gr_fast, atol=1e-5).item()
+    assert mx.allclose(gp_ref, gp_fast, atol=1e-5).item()

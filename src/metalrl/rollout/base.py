@@ -6,7 +6,21 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from metalrl.config import RolloutConfig
+from metalrl.rollout.decoding import (
+    prefill_tokens as prefill_with_chunks,
+)
+from metalrl.rollout.decoding import (
+    sample_with_logprob,
+    slice_trajectory_for_training,
+)
 from metalrl.types import PromptItem, Trajectory
+
+__all__ = [
+    "RolloutEngine",
+    "prefill_with_chunks",
+    "sample_with_logprob",
+    "slice_trajectory_for_training",
+]
 
 
 class RolloutEngine(ABC):

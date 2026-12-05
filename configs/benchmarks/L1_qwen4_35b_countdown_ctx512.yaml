@@ -1,0 +1,51 @@
+# L1 Flagship 35B Baseline: Qwen4-35B-A3B full-parameter Countdown (ctx512, 256 GB Mac)
+data:
+  train_batch_size: 1
+  max_prompt_length: 512
+  max_response_length: 512
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen4-35B-A3B
+    enable_gradient_checkpointing: true
+  rollout:
+    n: 4
+    response_length: 512
+    temperature: 0.8
+    top_p: 0.95
+    dtype: bf16
+    stop_strings: ["</answer>"]
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    loss_agg_mode: token-mean
+    use_kl_loss: false
+    grad_clip: 1.0
+    optim:
+      lr: 1.0e-6
+
+algorithm:
+  adv_estimator: dapo
+
+trainer:
+  total_training_steps: 5
+
+env:
+  env_type: single_turn
+
+metalrl:
+  muon_lr: 5.0e-6
+  adamw_lr: 1.0e-6
+  state_bits: 8
+  freeze_patterns: ["ngram", "ple"]
+  logprob_chunk_size: 128
+  max_batch_size: 4
+  max_total_tokens: 1024
+  max_train_seq_len: 1024
+  verifier_workers: 4
+  benchmark:
+    benchmark_id: L1_qwen4_35b_countdown_ctx512
+    tier: L1
+    model_family: qwen4
+    workload: countdown
+    warmup_steps: 1

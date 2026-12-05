@@ -15,6 +15,7 @@ from metalrl.distributed import DistContext
 from metalrl.loss import chunked_logprobs, rlvr_policy_loss
 from metalrl.optim import HybridMuonAdamW
 from metalrl.rollout import RolloutEngine
+from metalrl.rollout.decoding import sample_with_logprob as _sample_with_logprob
 from metalrl.trainer import Learner
 from metalrl.types import PromptItem, RolloutBatch, Trajectory
 
@@ -101,37 +102,6 @@ def prepare_svg_prompt(
         ground_truth=image if ground_truth is None else ground_truth,
         metadata={"prompt_embeds": prompt_embeds},
     )
-
-
-def _sample_with_logprob(
-    logits: mx.array,
-    temperature: float,
-    top_p: float,
-) -> tuple[mx.array, mx.array]:
-    """Sample token IDs from [B, V] logits and return (token_ids [B], logprobs [B])."""
-    logits_f32 = logits.astype(mx.float32)
-    log_probs = logits_f32 - mx.logsumexp(logits_f32, axis=-1, keepdims=True)
-
-    if temperature <= 0.0:
-        tokens = mx.argmax(logits_f32, axis=-1).astype(mx.int32)
-    else:
-        scaled = logits_f32 / temperature
-        if top_p < 1.0:
-            sorted_idx = mx.argsort(-scaled, axis=-1)
-            sorted_logits = mx.take_along_axis(scaled, sorted_idx, axis=-1)
-            sorted_probs = mx.softmax(sorted_logits, axis=-1)
-            cum_probs = mx.cumsum(sorted_probs, axis=-1)
-            mask = (cum_probs - sorted_probs) > top_p
-            sorted_logits = mx.where(mask, mx.array(-1e9, dtype=mx.float32), sorted_logits)
-            sampled_pos = mx.random.categorical(sorted_logits)
-            tokens = mx.take_along_axis(
-                sorted_idx, sampled_pos[:, None], axis=-1
-            ).squeeze(-1).astype(mx.int32)
-        else:
-            tokens = mx.random.categorical(scaled).astype(mx.int32)
-
-    picked_lp = mx.take_along_axis(log_probs, tokens[:, None], axis=-1).squeeze(-1)
-    return tokens, picked_lp
 
 
 class UnlimitedSVGRolloutEngine(RolloutEngine):

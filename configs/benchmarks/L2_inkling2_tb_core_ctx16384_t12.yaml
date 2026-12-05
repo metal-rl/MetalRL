@@ -1,0 +1,64 @@
+# L2 Real Terminal-Bench Core Benchmark: Inkling-2-Mini (NVFP4) with Podman sandboxes (ctx16384)
+data:
+  train_batch_size: 2
+  max_prompt_length: 15360
+  max_response_length: 1024
+
+actor_rollout_ref:
+  model:
+    path: nativ-community/Inkling-2-Mini-nvfp4
+    enable_gradient_checkpointing: true
+  rollout:
+    n: 4
+    response_length: 1024
+    temperature: 0.8
+    top_p: 0.95
+    dtype: bf16
+    multi_turn:
+      enable: true
+      max_assistant_turns: 12
+      max_concurrent_envs: 8
+      turn_timeout_seconds: 30.0
+      episode_timeout_seconds: 300.0
+      env_obs_max_chars: 6144
+  actor:
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    loss_agg_mode: token-mean
+    use_kl_loss: false
+    grad_clip: 1.0
+    optim:
+      lr: 2.0e-6
+
+algorithm:
+  adv_estimator: dapo
+  mask_truncated: false
+
+trainer:
+  total_training_steps: 5
+
+env:
+  env_type: terminal_bench
+  runtime: podman
+  max_concurrent_sandboxes: 8
+  command_timeout_seconds: 30.0
+  setup_timeout_seconds: 120.0
+  verify_timeout_seconds: 120.0
+  cleanup: true
+
+metalrl:
+  muon_lr: 1.0e-5
+  adamw_lr: 2.0e-6
+  state_bits: 8
+  logprob_chunk_size: 128
+  max_batch_size: 4
+  prefill_chunk_size: 2048
+  max_total_tokens: 16384
+  max_train_seq_len: 16384
+  verifier_workers: 4
+  benchmark:
+    benchmark_id: L2_inkling2_tb_core_ctx16384_t12
+    tier: L2
+    model_family: inkling2
+    workload: terminal_bench
+    warmup_steps: 1

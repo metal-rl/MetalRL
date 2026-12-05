@@ -25,9 +25,13 @@ from mlx.utils import tree_map
 from metalrl.config import RolloutConfig, TrainConfig
 from metalrl.distributed import DistContext
 from metalrl.loss import chunked_rlvr_head_backward
-from metalrl.models.unlimited_svg import _sample_with_logprob
 from metalrl.optim import HybridMuonAdamW
 from metalrl.rollout import RolloutEngine
+from metalrl.rollout.decoding import (
+    async_decode_batch,
+    prefill_tokens,
+    slice_trajectory_for_training,
+)
 from metalrl.trainer import Learner
 from metalrl.types import PromptItem, RolloutBatch, Trajectory
 
@@ -304,56 +308,56 @@ class Qwen4TextRolloutEngine(RolloutEngine):
         lm.eval()
         trajectories: list[Trajectory] = []
         g = config.group_size
+        max_b = config.max_batch_size if config.max_batch_size is not None else g
+        if not self.batched:
+            max_b = 1
+        active_stops = tuple(
+            dict.fromkeys((*self.stop_strings, *(s.lower() for s in config.stop_strings)))
+        )
 
         for prompt in prompts:
             prompt_ids = mx.array([prompt.prompt_tokens], dtype=mx.int32)
-            if self.batched and g > 1:
-                batched_ids = mx.repeat(prompt_ids, g, axis=0)
+            eff_max_new = config.max_new_tokens
+            if config.max_total_tokens is not None:
+                eff_max_new = min(
+                    eff_max_new, max(0, config.max_total_tokens - len(prompt.prompt_tokens))
+                )
+
+            for batch_start in range(0, g, max_b):
+                cur_b = min(max_b, g - batch_start)
+                if eff_max_new == 0:
+                    for _ in range(cur_b):
+                        trajectories.append(
+                            Trajectory(
+                                prompt_id=prompt.prompt_id,
+                                prompt_tokens=prompt.prompt_tokens,
+                                completion_tokens=[],
+                                completion_text="",
+                                old_logprobs=[],
+                                finished=False,
+                                truncated=True,
+                            )
+                        )
+                    continue
+
+                batched_ids = mx.repeat(prompt_ids, cur_b, axis=0) if cur_b > 1 else prompt_ids
                 cache = lm.make_cache() if hasattr(lm, "make_cache") else make_prompt_cache(lm)
-                out = lm(batched_ids, cache=cache)
-                next_logits = out.logits[:, -1, :]
-
-                comp_tokens: list[list[int]] = [[] for _ in range(g)]
-                comp_lps: list[list[float]] = [[] for _ in range(g)]
-                finished = [False] * g
-                recent_text = [""] * g
-
-                for _ in range(config.max_new_tokens):
-                    tokens, lps = _sample_with_logprob(
-                        next_logits,
-                        temperature=config.temperature,
-                        top_p=config.top_p,
-                    )
-                    mx.eval(tokens, lps)
-                    tok_list = tokens.tolist()
-                    lp_list = lps.tolist()
-
-                    all_done = True
-                    for i in range(g):
-                        if finished[i]:
-                            continue
-                        tid = int(tok_list[i])
-                        comp_tokens[i].append(tid)
-                        comp_lps[i].append(float(lp_list[i]))
-                        if tid in self.eos_token_ids:
-                            finished[i] = True
-                            continue
-                        if self.stop_strings:
-                            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
-                            recent_text[i] = (recent_text[i] + piece)[-32:].lower()
-                            if any(s in recent_text[i] for s in self.stop_strings):
-                                finished[i] = True
-                                continue
-                        all_done = False
-
-                    if all_done:
-                        break
-
-                    out = lm(tokens[:, None], cache=cache)
-                    next_logits = out.logits[:, -1, :]
-
-                del cache, out, next_logits
-                for i in range(g):
+                next_logits = prefill_tokens(
+                    lm, batched_ids, cache, prefill_chunk_size=config.prefill_chunk_size
+                )
+                comp_tokens, comp_lps, finished = async_decode_batch(
+                    lm,
+                    next_logits,
+                    cache,
+                    max_new_tokens=eff_max_new,
+                    temperature=config.temperature,
+                    top_p=config.top_p,
+                    tokenizer=self.tokenizer,
+                    eos_token_ids=self.eos_token_ids,
+                    stop_strings=active_stops,
+                )
+                del cache, next_logits
+                for i in range(cur_b):
                     text = self.tokenizer.decode(comp_tokens[i], skip_special_tokens=True)
                     trajectories.append(
                         Trajectory(
@@ -363,53 +367,7 @@ class Qwen4TextRolloutEngine(RolloutEngine):
                             completion_text=text,
                             old_logprobs=comp_lps[i],
                             finished=finished[i],
-                        )
-                    )
-            else:
-                for _ in range(g):
-                    cache = lm.make_cache() if hasattr(lm, "make_cache") else make_prompt_cache(lm)
-                    out = lm(prompt_ids, cache=cache)
-                    next_logits = out.logits[:, -1, :]
-
-                    comp_tokens_s: list[int] = []
-                    comp_lps_s: list[float] = []
-                    finished_s = False
-                    recent_text_s = ""
-
-                    for _ in range(config.max_new_tokens):
-                        tokens, lps = _sample_with_logprob(
-                            next_logits,
-                            temperature=config.temperature,
-                            top_p=config.top_p,
-                        )
-                        mx.eval(tokens, lps)
-                        tid = int(tokens[0].item())
-                        comp_tokens_s.append(tid)
-                        comp_lps_s.append(float(lps[0].item()))
-
-                        if tid in self.eos_token_ids:
-                            finished_s = True
-                            break
-                        if self.stop_strings:
-                            piece = self.tokenizer.decode([tid], skip_special_tokens=False)
-                            recent_text_s = (recent_text_s + piece)[-32:].lower()
-                            if any(s in recent_text_s for s in self.stop_strings):
-                                finished_s = True
-                                break
-
-                        out = lm(tokens[:, None], cache=cache)
-                        next_logits = out.logits[:, -1, :]
-
-                    del cache, out, next_logits
-                    text = self.tokenizer.decode(comp_tokens_s, skip_special_tokens=True)
-                    trajectories.append(
-                        Trajectory(
-                            prompt_id=prompt.prompt_id,
-                            prompt_tokens=prompt.prompt_tokens,
-                            completion_tokens=comp_tokens_s,
-                            completion_text=text,
-                            old_logprobs=comp_lps_s,
-                            finished=finished_s,
+                            truncated=not finished[i],
                         )
                     )
 
@@ -543,13 +501,22 @@ class Qwen4FullParamLearner(Learner):
         dist: DistContext,
     ) -> tuple[float, dict[str, float]]:
         lm = self.model.language_model
-        active_trajs = [
-            t for t in batch.trajectories if t.completion_tokens and abs(t.advantage) >= 1e-8
-        ]
-        if not active_trajs:
+        prepared: list[tuple[Trajectory, list[int], list[float], list[float] | None, int]] = []
+        for t in batch.trajectories:
+            if not t.completion_tokens or abs(t.advantage) < 1e-8:
+                continue
+            if config.rollout.mask_truncated and t.truncated:
+                continue
+            comp_t, old_lp_t, mask_t, trainable_n = slice_trajectory_for_training(
+                t, config.max_train_seq_len
+            )
+            if trainable_n > 0:
+                prepared.append((t, comp_t, old_lp_t, mask_t, trainable_n))
+
+        if not prepared:
             return 0.0, {"active_trajs": 0.0, "grad_norm": 0.0}
 
-        total_active_tokens = sum(len(t.completion_tokens) for t in active_trajs)
+        total_active_tokens = sum(item[4] for item in prepared)
         tied = bool(lm.args.tie_word_embeddings)
         head_weight = lm.model.embed_tokens.weight if tied else lm.lm_head.weight
         head_trainable = (
@@ -587,18 +554,21 @@ class Qwen4FullParamLearner(Learner):
         max_ratio = 0.0
 
         with _differentiable_qwen4(lm):
-            for traj in active_trajs:
+            for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
                 prompt_len = len(traj.prompt_tokens)
-                comp_len = len(traj.completion_tokens)
-                full_seq = traj.prompt_tokens + traj.completion_tokens[:-1]
+                comp_len = len(comp_tokens)
+                full_seq = traj.prompt_tokens + comp_tokens[:-1]
                 full_ids = mx.array(full_seq, dtype=mx.int32)
-                comp_ids = mx.array(traj.completion_tokens, dtype=mx.int32)
-                old_lps = mx.array(traj.old_logprobs, dtype=mx.float32)
+                comp_ids = mx.array(comp_tokens, dtype=mx.int32)
+                old_lps = mx.array(old_lp_list, dtype=mx.float32)
+                mask_arr = (
+                    mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
+                )
 
                 if config.loss_reduction == "token":
-                    traj_weight = comp_len / max(1, total_active_tokens)
+                    traj_weight = trainable_n / max(1, total_active_tokens)
                 else:
-                    traj_weight = 1.0 / len(active_trajs)
+                    traj_weight = 1.0 / len(prepared)
 
                 # Stage 1: Detached forward -> O(chunk * V) head backward
                 fwd_cache = lm.make_cache() if hasattr(lm, "make_cache") else None
@@ -613,6 +583,7 @@ class Qwen4FullParamLearner(Learner):
                     comp_ids,
                     old_lps,
                     traj.advantage,
+                    loss_mask=mask_arr,
                     chunk_size=config.logprob_chunk_size,
                     clip_low=config.clip_low,
                     clip_high=config.clip_high,
@@ -639,10 +610,10 @@ class Qwen4FullParamLearner(Learner):
                 mx.clear_cache()
 
                 total_loss += loss_val
-                sum_clip += m_t["clip_frac"] * comp_len
-                sum_tis += m_t["tis_clip_frac"] * comp_len
-                sum_ratio += m_t["ratio_mean"] * comp_len
-                sum_kl += m_t["approx_kl"] * comp_len
+                sum_clip += m_t["clip_frac"] * trainable_n
+                sum_tis += m_t["tis_clip_frac"] * trainable_n
+                sum_ratio += m_t["ratio_mean"] * trainable_n
+                sum_kl += m_t["approx_kl"] * trainable_n
                 max_ratio = max(max_ratio, m_t["ratio_max"])
 
         if head_trainable and acc_head_grad is not None:
@@ -663,7 +634,7 @@ class Qwen4FullParamLearner(Learner):
         mx.clear_cache()
 
         metrics = {
-            "active_trajs": float(len(active_trajs)),
+            "active_trajs": float(len(prepared)),
             "grad_norm": float(grad_norm),
             "clip_frac": sum_clip / max(1, total_active_tokens),
             "tis_clip_frac": sum_tis / max(1, total_active_tokens),

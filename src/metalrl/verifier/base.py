@@ -17,6 +17,21 @@ class Verifier(ABC):
         """Return a scalar reward for the trajectory."""
 
 
+class EnvRewardVerifier(Verifier):
+    """Verifier that uses precomputed `trajectory.env_reward` from interactive environments."""
+
+    def __init__(self, fallback: Verifier | None = None, default_reward: float = 0.0) -> None:
+        self._fallback = fallback
+        self._default_reward = float(default_reward)
+
+    def score(self, prompt: PromptItem, trajectory: Trajectory) -> float:
+        if trajectory.env_reward is not None:
+            return float(trajectory.env_reward)
+        if self._fallback is not None:
+            return float(self._fallback.score(prompt, trajectory))
+        return self._default_reward
+
+
 class VerifierPool:
     """Evaluates trajectories concurrently while keeping the GPU free."""
 
