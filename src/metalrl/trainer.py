@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 
@@ -73,8 +74,10 @@ class RLVRTrainer:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def run_step(self, step: int, prompts: Sequence[PromptItem]) -> TrainMetrics:
-        """Execute one full RLVR step: rollout -> verify -> advantage -> learner update."""
+    def _rollout_and_score(
+        self,
+        prompts: Sequence[PromptItem],
+    ) -> tuple[list[Any], list[float], float, float]:
         t0 = time.perf_counter()
         trajectories = self.rollout_engine.generate(prompts, self.config.rollout)
         self.rollout_engine.release_cache()
@@ -88,18 +91,84 @@ class RLVRTrainer:
                 if traj.truncated and traj.env_reward is None:
                     traj.reward = float(traj.reward) - penalty
                     rewards[i] = traj.reward
+        t2 = time.perf_counter()
+        return trajectories, rewards, t1 - t0, t2 - t1
+
+    @staticmethod
+    def _split_active_groups(trajectories: Sequence[Any]) -> tuple[list[Any], int, int]:
+        """Partition trajectories into informative (non-zero reward variance) prompt groups."""
+        by_prompt: dict[str, list[Any]] = {}
+        for traj in trajectories:
+            by_prompt.setdefault(traj.prompt_id, []).append(traj)
+
+        kept: list[Any] = []
+        active_groups = 0
+        for group in by_prompt.values():
+            r_min = min(t.reward for t in group)
+            r_max = max(t.reward for t in group)
+            if (r_max - r_min) > 1e-8:
+                kept.extend(group)
+                active_groups += 1
+        return kept, active_groups, len(by_prompt)
+
+    def run_step(
+        self,
+        step: int,
+        prompts: Sequence[PromptItem],
+        *,
+        extra_prompt_provider: Callable[[int], Sequence[PromptItem]] | None = None,
+    ) -> TrainMetrics:
+        """Execute one full RLVR step: rollout -> verify -> (dynamic sample) -> learner update."""
+        trajectories, rewards, rollout_sec, verify_sec = self._rollout_and_score(prompts)
+
+        kept_trajs, active_groups, total_groups = self._split_active_groups(trajectories)
+        resample_rounds = 0
+        filtered_zero_var_groups = total_groups - active_groups
+
+        if self.config.dynamic_sampling:
+            target_groups = max(1, len(prompts))
+            seen_ids = {p.prompt_id for p in prompts}
+            while (
+                active_groups < target_groups
+                and resample_rounds < self.config.max_dynamic_resample_rounds
+                and extra_prompt_provider is not None
+            ):
+                resample_rounds += 1
+                extra_prompts = [
+                    p for p in extra_prompt_provider(resample_rounds) if p.prompt_id not in seen_ids
+                ]
+                if not extra_prompts:
+                    extra_prompts = list(extra_prompt_provider(resample_rounds))
+                if not extra_prompts:
+                    break
+                seen_ids.update(p.prompt_id for p in extra_prompts)
+                ex_trajs, ex_rewards, ex_r_sec, ex_v_sec = self._rollout_and_score(extra_prompts)
+                rollout_sec += ex_r_sec
+                verify_sec += ex_v_sec
+                rewards.extend(ex_rewards)
+                ex_kept, ex_active, ex_total = self._split_active_groups(ex_trajs)
+                kept_trajs.extend(ex_kept)
+                active_groups += ex_active
+                total_groups += ex_total
+                filtered_zero_var_groups += ex_total - ex_active
+
+            trajectories = kept_trajs
+
+        t_adv = time.perf_counter()
         normalize_std = self.config.loss_type != "dr_grpo"
         compute_group_advantages(trajectories, normalize_std=normalize_std)
-        t2 = time.perf_counter()
+        verify_sec += time.perf_counter() - t_adv
 
         zero_adv = sum(1 for t in trajectories if abs(t.advantage) < 1e-8)
         zero_adv_frac = zero_adv / len(trajectories) if trajectories else 1.0
+        active_group_frac = active_groups / max(1, total_groups)
 
+        t_upd0 = time.perf_counter()
         self.buffer.put(RolloutBatch(step=step, trajectories=trajectories))
         batch = self.buffer.get()
         loss, extra = self.learner.update_with_metrics(batch, self.config, self.dist)
         self.rollout_engine.sync_weights(self.learner.get_weights())
-        t3 = time.perf_counter()
+        update_sec = time.perf_counter() - t_upd0
 
         mean_reward = sum(rewards) / len(rewards) if rewards else 0.0
         mean_tokens = (
@@ -114,6 +183,9 @@ class RLVRTrainer:
         )
         merged_extra = dict(extra)
         merged_extra.setdefault("zero_adv_frac", zero_adv_frac)
+        merged_extra.setdefault("active_group_frac", active_group_frac)
+        merged_extra.setdefault("filtered_zero_var_groups", float(filtered_zero_var_groups))
+        merged_extra.setdefault("dynamic_resample_rounds", float(resample_rounds))
         merged_extra.setdefault("mean_turns", batch.mean_turns)
         merged_extra.setdefault("truncated_frac", batch.truncated_frac)
         merged_extra.setdefault("mean_trainable_tokens", mean_trainable_tokens)
@@ -150,9 +222,9 @@ class RLVRTrainer:
             loss=float(loss),
             mean_reward=mean_reward,
             mean_completion_tokens=mean_tokens,
-            rollout_seconds=t1 - t0,
-            verify_seconds=t2 - t1,
-            update_seconds=t3 - t2,
+            rollout_seconds=rollout_sec,
+            verify_seconds=verify_sec,
+            update_seconds=update_sec,
             extra=merged_extra,
         )
         self._append_jsonl(metrics)
@@ -169,7 +241,12 @@ class RLVRTrainer:
         history: list[TrainMetrics] = []
         for step in range(start_step, self.config.num_steps + 1):
             prompts = prompt_provider(step)
-            metrics = self.run_step(step, prompts)
+            extra_provider = (
+                (lambda rnd, _s=step: prompt_provider(_s + rnd))
+                if self.config.dynamic_sampling
+                else None
+            )
+            metrics = self.run_step(step, prompts, extra_prompt_provider=extra_provider)
             history.append(metrics)
             if on_step is not None:
                 on_step(metrics)

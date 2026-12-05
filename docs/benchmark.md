@@ -37,7 +37,20 @@ All benchmark definitions live under `configs/benchmarks/*.yaml` and validate di
 - **Numerical regression gates**:
   - Step-1 on-policy consistency: `ratio_mean` within `[0.95, 1.05]` and `approx_kl < 0.02`.
 
-## 3. Running & Comparing Benchmarks
+## 3. Measured Reference Baselines (Apple M5 Ultra, 256 GB UMA, MLX 0.32.5)
+
+Reference numbers for `Inkling-2-Mini-nvfp4` across the three optimization tracks (**General Long-Context**, **Traditional Single-Turn RLVR**, and **Agentic Multi-Turn RL**):
+
+| Track | Benchmark ID | Baseline | Optimized (Wave 1–3) | Speedup / Savings | Peak UMA | Step-1 Ratio / KL |
+| :--- | :--- | ---: | ---: | :--- | ---: | :--- |
+| **Traditional RLVR** | `L1_inkling2_countdown_ctx512` | 43.29s step (95.0 tok/s rollout) | **26.73s** step (**156.7 tok/s**) | **-38.2% step / +65.0% rollout** | 41.38 GB | `0.9988 / 0.00052` |
+| **Long-Context** | `L1_inkling2_synth_ctx2048` | 39.20s step (18.08s update) | **33.90s** step (**14.00s** update) | **-13.5% step / -22.5% update** | 41.35 GB | `0.9990 / 0.00299` |
+| **Long-Context** | `L1_inkling2_synth_ctx4096` | 79.25s step (55.52s update) | **46.61s** step (**25.67s** update) | **-41.2% step / -53.8% update (2.16×)** | **41.37 GB** (-2.8 GB) | `1.0004 / 0.00312` |
+| **Long-Context** | `L1_inkling2_synth_ctx8192` | 252.60s step (214.75s update, 82.9 GB) | **100.59s** step (**63.32s** update) | **-60.2% step / -70.5% update (3.39×)** | **49.16 GB** (-33.8 GB) | `0.9998 / 0.00220` |
+| **Long-Context** | `L1_inkling2_synth_ctx16384` | — | **237.63s** step (42.8s rollout / 194.8s update) | **16k unlocked (<8k unopt memory!)** | **67.71 GB** | `0.9991 / 0.00132` |
+| **Agentic RL** | `L0_minicpm5_15b_tb_builtin_ctx2048_t6` *(Inkling-2)* | 96.08s step (65.6 tok/s rollout) | **22.63s** step (**167.9 tok/s**) | **-76.4% step (4.25×) / +155.9% rollout** | 31.55 GB | `1.0000 / 0.00000` |
+
+## 4. Running & Comparing Benchmarks
 
 ```bash
 # List all registered veRL-style YAML benchmark configs

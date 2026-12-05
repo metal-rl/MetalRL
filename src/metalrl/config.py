@@ -212,6 +212,7 @@ class EnvConfig:
     image_override: str | None = None
     workdir: str = "/workspace"
     cleanup: bool = True
+    prewarm_containers: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
@@ -220,6 +221,10 @@ class EnvConfig:
         if self.max_concurrent_sandboxes < 1:
             raise ValueError(
                 f"env.max_concurrent_sandboxes must be >= 1, got {self.max_concurrent_sandboxes}"
+            )
+        if self.prewarm_containers < 0:
+            raise ValueError(
+                f"env.prewarm_containers must be >= 0, got {self.prewarm_containers}"
             )
         if self.command_timeout_seconds <= 0.0:
             raise ValueError(
@@ -321,6 +326,7 @@ class TrainConfig:
     gradient_checkpointing: bool = True
     max_train_seq_len: int | None = None
     dynamic_sampling: bool = False
+    max_dynamic_resample_rounds: int = 2
     num_steps: int = 100
     verifier_workers: int = 8
     checkpoint_dir: str | None = None
@@ -369,6 +375,11 @@ class TrainConfig:
         if self.max_train_seq_len is not None and self.max_train_seq_len < 2:
             raise ValueError(
                 f"max_train_seq_len must be >= 2 when set, got {self.max_train_seq_len}"
+            )
+        if self.max_dynamic_resample_rounds < 0:
+            raise ValueError(
+                "max_dynamic_resample_rounds must be >= 0, "
+                f"got {self.max_dynamic_resample_rounds}"
             )
         if self.num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {self.num_steps}")
@@ -569,6 +580,12 @@ class TrainConfig:
             gradient_checkpointing=bool(model_cfg.get("enable_gradient_checkpointing", True)),
             max_train_seq_len=int(max_train_seq) if max_train_seq is not None else None,
             dynamic_sampling=bool(filter_groups.get("enable", False)),
+            max_dynamic_resample_rounds=int(
+                filter_groups.get(
+                    "max_num_gen_batches",
+                    metal_cfg.get("max_dynamic_resample_rounds", 2),
+                )
+            ),
             num_steps=int(trainer_cfg.get("total_training_steps", 100)),
             verifier_workers=int(metal_cfg.get("verifier_workers", 8)),
             checkpoint_dir=trainer_cfg.get("default_local_dir"),
@@ -724,7 +741,10 @@ class TrainConfig:
             "algorithm": {
                 "adv_estimator": self.loss_type,
                 "mask_truncated": self.rollout.mask_truncated,
-                "filter_groups": {"enable": self.dynamic_sampling},
+                "filter_groups": {
+                    "enable": self.dynamic_sampling,
+                    "max_num_gen_batches": self.max_dynamic_resample_rounds,
+                },
             },
             "trainer": {
                 "total_training_steps": self.num_steps,
@@ -743,6 +763,7 @@ class TrainConfig:
                 "verify_timeout_seconds": self.env.verify_timeout_seconds,
                 "workdir": self.env.workdir,
                 "cleanup": self.env.cleanup,
+                "prewarm_containers": self.env.prewarm_containers,
                 "extra": dict(self.env.extra),
             },
             "metalrl": {

@@ -5,8 +5,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -625,12 +624,14 @@ class AgentRolloutEngine(RolloutEngine):
         *,
         format_observation: Callable[[str], str] = default_format_observation,
         evaluate_on_end: bool = True,
+        batch_coalesce_seconds: float = 0.015,
     ) -> None:
         self.turn_generator = turn_generator
         self.environment = environment
         self.tokenizer = tokenizer
         self.format_observation = format_observation
         self.evaluate_on_end = evaluate_on_end
+        self.batch_coalesce_seconds = max(0.0, float(batch_coalesce_seconds))
 
     def _init_episode(self, ep: _EpisodeState, config: RolloutConfig) -> None:
         ep.start_time = time.perf_counter()
@@ -694,6 +695,12 @@ class AgentRolloutEngine(RolloutEngine):
                 pass
             ep.session = None
 
+    def _evaluate_and_close_episode(self, ep: _EpisodeState) -> float:
+        try:
+            return self._evaluate_episode(ep)
+        finally:
+            self._close_episode(ep)
+
     def generate(
         self,
         prompts: Sequence[PromptItem],
@@ -714,53 +721,199 @@ class AgentRolloutEngine(RolloutEngine):
             return []
 
         max_workers = max(1, min(config.max_concurrent_envs, len(episodes)))
+        max_gpu_batch = (
+            config.max_batch_size if config.max_batch_size is not None else len(episodes)
+        )
         pool = ThreadPoolExecutor(max_workers=max_workers)
-        try:
-            # Phase 1: Concurrent environment setup & reset
-            init_futures: list[tuple[_EpisodeState, Future[None]]] = [
-                (ep, pool.submit(self._init_episode, ep, config)) for ep in episodes
-            ]
-            for ep, fut in init_futures:
+
+        # Event-driven continuous loop:
+        # pending maps Future -> (kind, ep, started_at, deadline_at)
+        pending: dict[Future[Any], tuple[str, _EpisodeState, float, float]] = {}
+        ready: list[_EpisodeState] = []
+
+        def _submit_eval(ep: _EpisodeState) -> None:
+            ep.done = True
+            self.turn_generator.release_episode(ep.episode_id)
+            now_t = time.perf_counter()
+            fut = pool.submit(self._evaluate_and_close_episode, ep)
+            pending[fut] = ("eval", ep, now_t, now_t + config.episode_timeout_seconds)
+
+        def _finish_eval(ep: _EpisodeState, reward: float) -> None:
+            ep.final_reward = float(reward)
+            if ep.truncated and config.overlong_penalty != 0.0:
+                ep.final_reward -= abs(config.overlong_penalty)
+            ep.total_seconds = time.perf_counter() - ep.start_time
+
+        def _handle_completed_future(
+            fut: Future[Any],
+            kind: str,
+            ep: _EpisodeState,
+            started_at: float,
+        ) -> None:
+            now_t = time.perf_counter()
+            if kind == "init":
                 try:
-                    fut.result(timeout=config.episode_timeout_seconds)
-                except FuturesTimeoutError:
-                    ep.timed_out = True
-                    ep.truncated = True
-                    ep.done = True
-                    ep.error = "init_timeout"
+                    fut.result()
                 except Exception as exc:  # noqa: BLE001
                     ep.error = f"init_error: {exc}"
                     ep.truncated = True
                     ep.done = True
+                if ep.done:
+                    _submit_eval(ep)
+                else:
+                    ready.append(ep)
+                return
 
-            # Phase 2: Wave-based multi-turn rollout loop
-            for turn_idx in range(1, config.max_turns + 1):
-                now = time.perf_counter()
-                active: list[_EpisodeState] = []
+            if kind == "step":
+                ep.env_seconds += now_t - started_at
+                try:
+                    res: StepResult = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    ep.truncated = True
+                    ep.error = f"step_error: {exc}"
+                    _submit_eval(ep)
+                    return
+
+                ep.cumulative_step_reward += float(res.reward)
+                if res.info:
+                    ep.info.update(res.info)
+
+                if res.done:
+                    _submit_eval(ep)
+                    return
+                if ep.num_turns >= config.max_turns:
+                    ep.truncated = True
+                    _submit_eval(ep)
+                    return
+
+                obs_text = self.format_observation(
+                    truncate_observation(res.observation, config.env_obs_max_chars)
+                )
+                obs_toks = _encode_text(self.tokenizer, obs_text)
+                hit_cap = False
+                if config.max_total_tokens is not None:
+                    avail = max(0, config.max_total_tokens - len(ep.full_tokens))
+                    if avail <= 0:
+                        ep.truncated = True
+                        _submit_eval(ep)
+                        return
+                    if len(obs_toks) > avail:
+                        obs_toks = obs_toks[:avail]
+                        hit_cap = True
+                if obs_toks:
+                    ep.full_tokens.extend(obs_toks)
+                    ep.delta_tokens = list(obs_toks)
+                    ep.completion_tokens.extend(obs_toks)
+                    ep.old_logprobs.extend([0.0] * len(obs_toks))
+                    ep.loss_mask.extend([0.0] * len(obs_toks))
+                    ep.transcript_parts.append(obs_text)
+                if hit_cap or (
+                    config.max_total_tokens is not None
+                    and len(ep.full_tokens) >= config.max_total_tokens
+                ):
+                    ep.truncated = True
+                    _submit_eval(ep)
+                else:
+                    ready.append(ep)
+                return
+
+            # kind == "eval"
+            try:
+                score = float(fut.result())
+            except Exception as exc:  # noqa: BLE001
+                ep.info["eval_error"] = str(exc)
+                score = ep.cumulative_step_reward
+            _finish_eval(ep, score)
+
+        def _drain_pending() -> None:
+            now_t = time.perf_counter()
+            completed = [f for f in pending if f.done()]
+            for f in completed:
+                kind, ep, started_at, _ = pending.pop(f)
+                _handle_completed_future(f, kind, ep, started_at)
+
+            timed_out = [
+                f for f, (_, _, _, deadline) in pending.items() if now_t >= deadline
+            ]
+            for f in timed_out:
+                kind, ep, started_at, _ = pending.pop(f)
+                if kind == "init":
+                    ep.timed_out = True
+                    ep.truncated = True
+                    ep.error = "init_timeout"
+                    _submit_eval(ep)
+                elif kind == "step":
+                    ep.env_seconds += now_t - started_at
+                    ep.timed_out = True
+                    ep.truncated = True
+                    ep.error = "turn_timeout"
+                    _submit_eval(ep)
+                else:
+                    ep.info["eval_error"] = "eval_timeout"
+                    _finish_eval(ep, ep.cumulative_step_reward)
+
+        try:
+            # Submit all environment initializations concurrently without blocking GPU on stragglers
+            t_init = time.perf_counter()
+            for ep in episodes:
+                ep.start_time = t_init
+                fut = pool.submit(self._init_episode, ep, config)
+                pending[fut] = ("init", ep, t_init, t_init + config.episode_timeout_seconds)
+
+            while ready or pending:
+                _drain_pending()
+
+                if not ready:
+                    if not pending:
+                        break
+                    now_t = time.perf_counter()
+                    next_dl = min(dl for _, _, _, dl in pending.values())
+                    wait_s = max(0.005, min(0.05, next_dl - now_t))
+                    wait(list(pending.keys()), timeout=wait_s, return_when=FIRST_COMPLETED)
+                    continue
+
+                # Short coalesce window so peer envs that finish within a few ms batch together
+                # without waiting for slow stragglers.
+                if (
+                    self.batch_coalesce_seconds > 0.0
+                    and len(ready) < max_gpu_batch
+                    and any(k in ("init", "step") for k, _, _, _ in pending.values())
+                ):
+                    coalesce_end = time.perf_counter() + self.batch_coalesce_seconds
+                    while len(ready) < max_gpu_batch:
+                        env_futs = [
+                            f for f, (k, _, _, _) in pending.items() if k in ("init", "step")
+                        ]
+                        rem = coalesce_end - time.perf_counter()
+                        if not env_futs or rem <= 0.0:
+                            break
+                        wait(env_futs, timeout=rem, return_when=FIRST_COMPLETED)
+                        _drain_pending()
+
+                # Pop up to `max_gpu_batch` ready episodes for GPU decoding
+                batch_eps: list[_EpisodeState] = []
                 requests: list[TurnRequest] = []
-
-                for ep in episodes:
+                now_t = time.perf_counter()
+                while ready and len(batch_eps) < max_gpu_batch:
+                    ep = ready.pop(0)
                     if ep.done:
                         continue
-                    elapsed = now - ep.start_time
-                    if elapsed >= config.episode_timeout_seconds:
+                    if (now_t - ep.start_time) >= config.episode_timeout_seconds:
                         ep.timed_out = True
                         ep.truncated = True
-                        ep.done = True
-                        self.turn_generator.release_episode(ep.episode_id)
+                        ep.error = "episode_timeout"
+                        _submit_eval(ep)
                         continue
-
                     max_new = config.max_new_tokens
                     if config.max_total_tokens is not None:
                         remaining = config.max_total_tokens - len(ep.full_tokens)
                         if remaining <= 0:
                             ep.truncated = True
-                            ep.done = True
-                            self.turn_generator.release_episode(ep.episode_id)
+                            _submit_eval(ep)
                             continue
                         max_new = min(max_new, remaining)
 
-                    active.append(ep)
+                    batch_eps.append(ep)
                     requests.append(
                         TurnRequest(
                             episode_id=ep.episode_id,
@@ -768,21 +921,21 @@ class AgentRolloutEngine(RolloutEngine):
                             full_tokens=list(ep.full_tokens),
                             delta_tokens=list(ep.delta_tokens),
                             max_new_tokens=max_new,
-                            turn_index=turn_idx,
+                            turn_index=ep.num_turns + 1,
                         )
                     )
 
-                if not active:
-                    break
+                if not batch_eps:
+                    continue
 
-                # GPU generation (batched or cached incremental per-episode)
+                # GPU decode runs concurrently with any in-flight slow CPU/Podman sandboxes!
                 gen_t0 = time.perf_counter()
                 outputs = self.turn_generator.generate_turn(requests, config)
                 gen_dt = time.perf_counter() - gen_t0
-                per_ep_gen_dt = gen_dt / max(1, len(active))
+                per_ep_gen_dt = gen_dt / max(1, len(batch_eps))
 
-                step_futures: list[tuple[_EpisodeState, Future[StepResult], float]] = []
-                for ep, out in zip(active, outputs, strict=True):
+                step_now = time.perf_counter()
+                for ep, out in zip(batch_eps, outputs, strict=True):
                     ep.gen_seconds += per_ep_gen_dt
                     ep.num_turns += 1
                     ep.full_tokens.extend(out.tokens)
@@ -796,105 +949,25 @@ class AgentRolloutEngine(RolloutEngine):
                         len(ep.full_tokens) >= config.max_total_tokens
                     ):
                         ep.truncated = True
-                        ep.done = True
-                        self.turn_generator.release_episode(ep.episode_id)
+                        _submit_eval(ep)
                         continue
 
                     if ep.session is None:
-                        ep.done = True
+                        _submit_eval(ep)
                         continue
 
-                    step_start = time.perf_counter()
-                    step_futures.append(
-                        (ep, pool.submit(self._step_episode, ep, out.text), step_start)
-                    )
-
-                # Concurrent environment stepping with strict per-turn and episode timeouts
-                for ep, fut, step_start in step_futures:
                     rem_ep = max(
-                        0.05, config.episode_timeout_seconds - (time.perf_counter() - ep.start_time)
+                        0.05, config.episode_timeout_seconds - (step_now - ep.start_time)
                     )
-                    timeout = min(config.turn_timeout_seconds, rem_ep)
-                    try:
-                        res = fut.result(timeout=timeout)
-                        ep.env_seconds += time.perf_counter() - step_start
-                        ep.cumulative_step_reward += float(res.reward)
-                        if res.info:
-                            ep.info.update(res.info)
-                        if res.done:
-                            ep.done = True
-                            self.turn_generator.release_episode(ep.episode_id)
-                        elif turn_idx >= config.max_turns:
-                            ep.truncated = True
-                            ep.done = True
-                            self.turn_generator.release_episode(ep.episode_id)
-                        else:
-                            obs_text = self.format_observation(
-                                truncate_observation(res.observation, config.env_obs_max_chars)
-                            )
-                            obs_toks = _encode_text(self.tokenizer, obs_text)
-                            if config.max_total_tokens is not None:
-                                avail = max(0, config.max_total_tokens - len(ep.full_tokens))
-                                if avail <= 0:
-                                    ep.truncated = True
-                                    ep.done = True
-                                    self.turn_generator.release_episode(ep.episode_id)
-                                    continue
-                                if len(obs_toks) > avail:
-                                    obs_toks = obs_toks[:avail]
-                                    ep.truncated = True
-                                    ep.done = True
-                            if obs_toks:
-                                ep.full_tokens.extend(obs_toks)
-                                ep.delta_tokens = list(obs_toks)
-                                ep.completion_tokens.extend(obs_toks)
-                                ep.old_logprobs.extend([0.0] * len(obs_toks))
-                                ep.loss_mask.extend([0.0] * len(obs_toks))
-                                ep.transcript_parts.append(obs_text)
-                            if ep.done:
-                                self.turn_generator.release_episode(ep.episode_id)
-                    except FuturesTimeoutError:
-                        ep.env_seconds += time.perf_counter() - step_start
-                        ep.timed_out = True
-                        ep.truncated = True
-                        ep.done = True
-                        ep.error = "turn_timeout"
-                        self.turn_generator.release_episode(ep.episode_id)
-                    except Exception as exc:  # noqa: BLE001
-                        ep.env_seconds += time.perf_counter() - step_start
-                        ep.truncated = True
-                        ep.done = True
-                        ep.error = f"step_error: {exc}"
-                        self.turn_generator.release_episode(ep.episode_id)
-
-            # Mark any episodes that ran out of turns without finishing as truncated.
-            for ep in episodes:
-                if not ep.done:
-                    ep.truncated = True
-                    ep.done = True
-
-            # Phase 3: Concurrent final environment evaluation
-            eval_futures: list[tuple[_EpisodeState, Future[float]]] = [
-                (ep, pool.submit(self._evaluate_episode, ep)) for ep in episodes
-            ]
-            for ep, fut in eval_futures:
-                try:
-                    ep.final_reward = float(fut.result(timeout=config.episode_timeout_seconds))
-                except FuturesTimeoutError:
-                    ep.info["eval_error"] = "eval_timeout"
-                    ep.final_reward = ep.cumulative_step_reward
-                except Exception as exc:  # noqa: BLE001
-                    ep.info["eval_error"] = str(exc)
-                    ep.final_reward = ep.cumulative_step_reward
-
-                if ep.truncated and config.overlong_penalty != 0.0:
-                    ep.final_reward -= abs(config.overlong_penalty)
-
-                ep.total_seconds = time.perf_counter() - ep.start_time
+                    dl = step_now + min(config.turn_timeout_seconds, rem_ep)
+                    fut = pool.submit(self._step_episode, ep, out.text)
+                    pending[fut] = ("step", ep, step_now, dl)
 
         finally:
-            # Phase 4: Guaranteed parallel cleanup of all sessions (prevent container leaks)
-            cleanup_futures = [pool.submit(self._close_episode, ep) for ep in episodes]
+            # Guaranteed parallel cleanup of any still-open sessions (e.g. timed-out stragglers)
+            cleanup_futures = [
+                pool.submit(self._close_episode, ep) for ep in episodes if ep.session is not None
+            ]
             for fut in cleanup_futures:
                 try:
                     fut.result(timeout=30.0)
@@ -904,6 +977,12 @@ class AgentRolloutEngine(RolloutEngine):
 
         trajectories: list[Trajectory] = []
         for ep in episodes:
+            if ep.final_reward is None:
+                ep.final_reward = ep.cumulative_step_reward
+                if ep.truncated and config.overlong_penalty != 0.0:
+                    ep.final_reward -= abs(config.overlong_penalty)
+            if ep.total_seconds <= 0.0:
+                ep.total_seconds = time.perf_counter() - ep.start_time
             meta: dict[str, Any] = {
                 "episode_id": ep.episode_id,
                 "timed_out": ep.timed_out,
@@ -918,7 +997,7 @@ class AgentRolloutEngine(RolloutEngine):
                     completion_tokens=ep.completion_tokens,
                     completion_text="".join(ep.transcript_parts),
                     old_logprobs=ep.old_logprobs,
-                    reward=ep.final_reward if ep.final_reward is not None else 0.0,
+                    reward=ep.final_reward,
                     finished=not ep.truncated,
                     metadata=meta,
                     loss_mask=ep.loss_mask,

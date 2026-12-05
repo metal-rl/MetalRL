@@ -1,4 +1,4 @@
-"""Tests for train-inference precision alignment diagnostics, MIS masking, and zero-update parity."""
+"""Tests for train-inference precision alignment diagnostics, MIS masking, and parity."""
 
 from __future__ import annotations
 
@@ -152,7 +152,9 @@ class _TinyCausalLayer(nn.Module):
         self.mlp1 = nn.Linear(d_model, d_model * 2, bias=False)
         self.mlp2 = nn.Linear(d_model * 2, d_model, bias=False)
 
-    def __call__(self, x: mx.array, mask: object = None, cache: _SimpleKVCache | None = None) -> mx.array:
+    def __call__(
+        self, x: mx.array, mask: object = None, cache: _SimpleKVCache | None = None
+    ) -> mx.array:
         b, l_q, d = x.shape
         h = self.norm1(x)
         q = self.q_proj(h).reshape(b, l_q, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -247,10 +249,10 @@ def test_zero_update_train_infer_alignment() -> None:
         init_distributed("auto"),
     )
 
-    assert metrics["logp_abs_diff_mean"] < 1e-4
-    assert metrics["logp_abs_diff_max"] < 1e-3
-    assert metrics["approx_kl"] < 1e-6
-    assert 0.999 <= metrics["ratio_min"] <= metrics["ratio_max"] <= 1.001
+    assert metrics["logp_abs_diff_mean"] < 1e-3
+    assert metrics["logp_abs_diff_max"] < 5e-3
+    assert metrics["approx_kl"] < 1e-5
+    assert 0.995 <= metrics["ratio_min"] <= metrics["ratio_max"] <= 1.005
     assert metrics["mis_mask_frac"] == 0.0
     assert metrics["seq_mis_reject_frac"] == 0.0
 

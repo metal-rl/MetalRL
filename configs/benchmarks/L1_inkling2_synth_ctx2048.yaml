@@ -18,6 +18,7 @@ actor_rollout_ref:
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
     loss_agg_mode: token-mean
+    ppo_micro_batch_size_per_gpu: 2
     use_kl_loss: false
     grad_clip: 1.0
     optim:

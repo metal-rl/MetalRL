@@ -12,6 +12,7 @@ from metalrl.env.base import (
 from metalrl.env.terminal_bench import (
     DEFAULT_TERMINAL_SYSTEM_PROMPT,
     CommandResult,
+    ContainerPool,
     ContainerSandbox,
     LocalSubprocessSandbox,
     Sandbox,
@@ -30,6 +31,7 @@ __all__ = [
     "ActionParser",
     "BashTagActionParser",
     "CommandResult",
+    "ContainerPool",
     "ContainerSandbox",
     "DEFAULT_TERMINAL_SYSTEM_PROMPT",
     "EnvSession",

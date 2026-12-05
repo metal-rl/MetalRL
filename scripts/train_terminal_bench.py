@@ -194,6 +194,9 @@ def main() -> None:
         raise RuntimeError("No Terminal-Bench tasks found matching configuration")
 
     env = TerminalBenchEnvironment(cfg.env, tasks=tasks)
+    if cfg.env.prewarm_containers > 0:
+        warmed = env.prewarm(tasks)
+        print(f"Pre-warmed {warmed} standby container(s) ({env.resolved_runtime})")
     print(f"Loaded {len(tasks)} Terminal-Bench tasks | sandbox_runtime={env.resolved_runtime}")
 
     prompts = tasks_to_prompts(tasks, tokenizer, template_kwargs=template_kwargs)
@@ -249,7 +252,10 @@ def main() -> None:
             f"update={m.update_seconds:.1f}s peak={m.extra.get('peak_mem_gb', 0.0):.2f}GB"
         )
 
-    trainer.train(_prompt_provider, on_step=_on_step, start_step=start_step)
+    try:
+        trainer.train(_prompt_provider, on_step=_on_step, start_step=start_step)
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":

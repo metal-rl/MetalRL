@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -657,6 +659,136 @@ def _image_lock(tag: str) -> threading.Lock:
         return lock
 
 
+class ContainerPool:
+    """Thread-safe standby pool of pre-started Podman/Docker containers per `(image, workdir)`.
+
+    Eliminates container cold-start latency during concurrent Agentic RL rollouts by keeping
+    `pool_size` idle containers ready and replenishing asynchronously after checkout.
+    """
+
+    def __init__(
+        self,
+        runtime: str,
+        *,
+        pool_size: int = 2,
+        setup_timeout: float = 120.0,
+    ) -> None:
+        self.runtime = runtime
+        self.pool_size = max(0, int(pool_size))
+        self.setup_timeout = setup_timeout
+        self._lock = threading.Lock()
+        self._queues: dict[tuple[str, str], queue.Queue[str]] = {}
+        self._closed = False
+        atexit.register(self.close)
+
+    def _spawn_container(self, image: str, workdir: str) -> str:
+        res = _run_subprocess_group(
+            [
+                self.runtime,
+                "run",
+                "-d",
+                "--rm",
+                "-w",
+                workdir,
+                image,
+                "sh",
+                "-c",
+                f"mkdir -p {workdir} && sleep infinity",
+            ],
+            timeout=self.setup_timeout,
+        )
+        if res.exit_code != 0 or not res.stdout.strip():
+            raise RuntimeError(
+                f"{self.runtime} run failed for image {image!r}: {res.stderr or res.stdout}"
+            )
+        return res.stdout.strip().splitlines()[-1].strip()
+
+    def _queue_for(self, image: str, workdir: str) -> queue.Queue[str]:
+        key = (image, workdir)
+        with self._lock:
+            q = self._queues.get(key)
+            if q is None:
+                q = queue.Queue()
+                self._queues[key] = q
+            return q
+
+    def _replenish_async(self, image: str, workdir: str) -> None:
+        if self._closed or self.pool_size <= 0:
+            return
+        q = self._queue_for(image, workdir)
+        if q.qsize() >= self.pool_size:
+            return
+
+        def _worker() -> None:
+            if self._closed or q.qsize() >= self.pool_size:
+                return
+            try:
+                cid = self._spawn_container(image, workdir)
+            except Exception:  # noqa: BLE001
+                return
+            if self._closed:
+                self._force_rm(cid)
+            else:
+                q.put(cid)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def warm(self, image: str, workdir: str, count: int | None = None) -> int:
+        """Synchronously pre-start up to `count` (default `pool_size`) standby containers."""
+        if self._closed:
+            return 0
+        target = self.pool_size if count is None else max(0, int(count))
+        q = self._queue_for(image, workdir)
+        created = 0
+        while q.qsize() < target and not self._closed:
+            cid = self._spawn_container(image, workdir)
+            if self._closed:
+                self._force_rm(cid)
+                break
+            q.put(cid)
+            created += 1
+        return created
+
+    def acquire(self, image: str, workdir: str) -> str:
+        """Check out a warm standby container if available, else start one on demand."""
+        q = self._queue_for(image, workdir)
+        try:
+            cid = q.get_nowait()
+            self._replenish_async(image, workdir)
+            return cid
+        except queue.Empty:
+            cid = self._spawn_container(image, workdir)
+            self._replenish_async(image, workdir)
+            return cid
+
+    def _force_rm(self, cid: str) -> None:
+        try:
+            subprocess.run(
+                [self.runtime, "rm", "-f", cid],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15.0,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            queues = list(self._queues.values())
+            self._queues.clear()
+        for q in queues:
+            while True:
+                try:
+                    cid = q.get_nowait()
+                except queue.Empty:
+                    break
+                self._force_rm(cid)
+
+
 class ContainerSandbox(Sandbox):
     """Podman/Docker container sandbox for real Terminal-Bench 1.0 & 2.0/Harbor tasks."""
 
@@ -669,6 +801,7 @@ class ContainerSandbox(Sandbox):
         workdir: str | None = None,
         setup_timeout: float = 120.0,
         cleanup: bool = True,
+        pool: ContainerPool | None = None,
     ) -> None:
         self.task = task
         self.runtime = runtime
@@ -676,6 +809,7 @@ class ContainerSandbox(Sandbox):
         self.workdir = workdir or task.workdir or "/workspace"
         self.setup_timeout = setup_timeout
         self.cleanup = cleanup
+        self._pool = pool
         self._container_id: str | None = None
         self._closed = False
 
@@ -712,26 +846,30 @@ class ContainerSandbox(Sandbox):
 
     def start(self) -> None:
         image = self._ensure_image()
-        res = _run_subprocess_group(
-            [
-                self.runtime,
-                "run",
-                "-d",
-                "--rm",
-                "-w",
-                self.workdir,
-                image,
-                "sh",
-                "-c",
-                f"mkdir -p {self.workdir} && sleep infinity",
-            ],
-            timeout=self.setup_timeout,
-        )
-        if res.exit_code != 0 or not res.stdout.strip():
-            raise RuntimeError(
-                f"{self.runtime} run failed for {self.task.task_id}: {res.stderr or res.stdout}"
+        if self._pool is not None:
+            self._container_id = self._pool.acquire(image, self.workdir)
+        else:
+            res = _run_subprocess_group(
+                [
+                    self.runtime,
+                    "run",
+                    "-d",
+                    "--rm",
+                    "-w",
+                    self.workdir,
+                    image,
+                    "sh",
+                    "-c",
+                    f"mkdir -p {self.workdir} && sleep infinity",
+                ],
+                timeout=self.setup_timeout,
             )
-        self._container_id = res.stdout.strip().splitlines()[-1].strip()
+            if res.exit_code != 0 or not res.stdout.strip():
+                raise RuntimeError(
+                    f"{self.runtime} run failed for {self.task.task_id}: "
+                    f"{res.stderr or res.stdout}"
+                )
+            self._container_id = res.stdout.strip().splitlines()[-1].strip()
         if self.task.setup_script:
             setup_res = self.exec(self.task.setup_script, timeout=self.setup_timeout)
             if setup_res.exit_code != 0:
@@ -916,6 +1054,43 @@ class TerminalBenchEnvironment(Environment):
                 self._tasks_by_id[t.task_id] = t
 
         self._resolved_container_runtime = detect_container_runtime(self.config.runtime)
+        self._container_pool: ContainerPool | None = (
+            ContainerPool(
+                self._resolved_container_runtime,
+                pool_size=self.config.prewarm_containers,
+                setup_timeout=self.config.setup_timeout_seconds,
+            )
+            if self._resolved_container_runtime is not None and self.config.prewarm_containers > 0
+            else None
+        )
+
+    def prewarm(self, tasks: Sequence[TerminalBenchTask] | None = None) -> int:
+        """Build images and pre-warm standby containers for the given tasks."""
+        if self._container_pool is None:
+            return 0
+        target_tasks = list(tasks) if tasks is not None else list(self._tasks_by_id.values())
+        warmed = 0
+        seen: set[tuple[str, str]] = set()
+        for task in target_tasks:
+            sb = ContainerSandbox(
+                task,
+                runtime=self._container_pool.runtime,
+                image_override=self.config.image_override,
+                workdir=self.config.workdir,
+                setup_timeout=self.config.setup_timeout_seconds,
+            )
+            img = sb._ensure_image()
+            key = (img, sb.workdir)
+            if key in seen:
+                continue
+            seen.add(key)
+            warmed += self._container_pool.warm(img, sb.workdir)
+        return warmed
+
+    def close(self) -> None:
+        """Tear down any idle pre-warmed standby containers."""
+        if self._container_pool is not None:
+            self._container_pool.close()
 
     @property
     def resolved_runtime(self) -> str:
@@ -961,6 +1136,7 @@ class TerminalBenchEnvironment(Environment):
                 workdir=self.config.workdir,
                 setup_timeout=self.config.setup_timeout_seconds,
                 cleanup=self.config.cleanup,
+                pool=self._container_pool,
             )
 
         # runtime == "auto": prefer container when available, fall back to local for inline tasks
@@ -972,6 +1148,7 @@ class TerminalBenchEnvironment(Environment):
                 workdir=self.config.workdir,
                 setup_timeout=self.config.setup_timeout_seconds,
                 cleanup=self.config.cleanup,
+                pool=self._container_pool,
             )
         if task.dockerfile is not None:
             raise RuntimeError(
