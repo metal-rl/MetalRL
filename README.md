@@ -48,6 +48,15 @@ MetalRL initially focuses on deep, first-class support for two next-generation s
 | **Inkling-2-Mini** | 26.4B Looped MoE (24 physical / 48 looped visits, 128 experts, native NVFP4 + MXFP8) | Native mixed-precision backbone RLVR (~41 GB peak, runs on 48 GB+ Macs) or `--dequantize-experts` full-parameter 26B RLVR (128 GB+ Macs) |
 | **Qwen4-35B-A3B** | 35B-A3B Hybrid GDN + QSA + 256-expert MoE + PLE | Full-parameter 35B RLVR with 0-VRAM `mmap` N-gram offload & 8-bit Muon (256 GB Macs) |
 
+### Which Mac Do I Need?
+
+| Unified Memory | Supported Workload | Peak VRAM | Notes |
+| :--- | :--- | :--- | :--- |
+| **48 GB – 64 GB** | **Inkling-2-Mini** (26.4B Looped MoE) native mixed-precision RLVR | ~41.3 GB | Verified on Countdown (24 steps DAPO, flat memory) |
+| **128 GB – 192 GB** | **Inkling-2-Mini** full-parameter 26B MoE RLVR | ~90–120 GB | Pass `--dequantize-experts` |
+| **256 GB+** | **Qwen4-35B-A3B** full-parameter 35B RLVR | <256 GB | Uses 0-VRAM `mmap` PLE offload (~41 GB saved) + 8-bit Muon |
+| **Multi-Mac (TB5)** | Multi-node data-parallel & disaggregated Rollout/Learner | Scales linearly | Coming via Thunderbolt RDMA (`JACCL`) |
+
 ## Quickstart
 
 Requires macOS on Apple Silicon, Python 3.11–3.13, and [uv](https://docs.astral.sh/uv/).
