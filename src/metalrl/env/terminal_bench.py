@@ -1,23 +1,28 @@
-"""Terminal-Bench (1.0 & 2.0/Harbor) task loader, sandbox runtimes, and RL Environment."""
+"""Terminal-Bench (1.0, 2.0, & 4.1/Harbor) task loader, sandbox runtimes, and RL Environment."""
 
 from __future__ import annotations
 
 import atexit
 import hashlib
+import json
 import os
 import queue
+import re
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from metalrl.config import EnvConfig
 from metalrl.env.base import (
@@ -39,7 +44,7 @@ DEFAULT_TERMINAL_SYSTEM_PROMPT = (
 
 @dataclass(slots=True)
 class TerminalBenchTask:
-    """Self-contained Terminal-Bench task specification (supports TB 1.0 and TB 2.0/Harbor)."""
+    """Self-contained Terminal-Bench task specification (TB 1.0, 2.0, and 4.1/Harbor)."""
 
     task_id: str
     instruction: str
@@ -48,13 +53,55 @@ class TerminalBenchTask:
     docker_compose: Path | None = None
     test_script: Path | None = None
     tests_dir: Path | None = None
+    solution_script: Path | None = None
     setup_script: str | None = None
     verify_script: str | None = None
     base_image: str | None = None
     workdir: str = "/workspace"
     agent_timeout_seconds: float = 600.0
     test_timeout_seconds: float = 120.0
+    build_timeout_seconds: float = 300.0
+    verifier_mode: Literal["shared", "separate"] = "shared"
+    verifier_dockerfile: Path | None = None
+    verifier_image: str | None = None
+    verifier_env: dict[str, str] = field(default_factory=dict)
+    artifacts: tuple[str, ...] = ()
+    cpus: float | None = None
+    memory_mb: int | None = None
+    storage_mb: int | None = None
+    gpus: int | None = None
+    allow_internet: bool | None = None
+    env_vars: dict[str, str] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+_MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]i?b?)?\s*$", re.I)
+
+
+def _parse_memory_mb(raw: Any) -> int | None:
+    """Parse Harbor memory specs like `4096`, `'4G'`, `'2048m'`, `'512MiB'` into integer MB."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return max(1, int(raw))
+    m = _MEM_RE.match(str(raw))
+    if m is None:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "m").lower()
+    if unit.startswith("t"):
+        return max(1, int(val * 1024 * 1024))
+    if unit.startswith("g"):
+        return max(1, int(val * 1024))
+    if unit.startswith("k"):
+        return max(1, int(val / 1024))
+    return max(1, int(val))
+
+
+def _coerce_str_dict(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if v is not None}
 
 
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
@@ -110,7 +157,7 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
 
 
 def load_terminal_bench_task(task_dir: str | Path) -> TerminalBenchTask:
-    """Load a single Terminal-Bench 1.0 (`task.yaml`) or 2.0/Harbor (`task.toml`) directory."""
+    """Load a Terminal-Bench 1.0 (`task.yaml`), 2.0, or 4.1/Harbor (`task.toml`) directory."""
     root = Path(task_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Terminal-Bench task directory not found: {root}")
@@ -119,8 +166,19 @@ def load_terminal_bench_task(task_dir: str | Path) -> TerminalBenchTask:
     instruction = ""
     agent_timeout = 600.0
     test_timeout = 120.0
+    build_timeout = 300.0
     base_image: str | None = None
     workdir = "/workspace"
+    verifier_mode: Literal["shared", "separate"] = "shared"
+    verifier_image: str | None = None
+    verifier_env: dict[str, str] = {}
+    artifacts: tuple[str, ...] = ()
+    cpus: float | None = None
+    memory_mb: int | None = None
+    storage_mb: int | None = None
+    gpus: int | None = None
+    allow_internet: bool | None = None
+    env_vars: dict[str, str] = {}
 
     task_toml = root / "task.toml"
     task_yaml = root / "task.yaml"
@@ -131,10 +189,40 @@ def load_terminal_bench_task(task_dir: str | Path) -> TerminalBenchTask:
         env_cfg = meta.get("environment", {}) if isinstance(meta.get("environment"), dict) else {}
         agent_timeout = float(agent_cfg.get("timeout_sec", meta.get("agent_timeout_sec", 600.0)))
         test_timeout = float(verifier_cfg.get("timeout_sec", meta.get("test_timeout_sec", 120.0)))
+        build_timeout = float(env_cfg.get("build_timeout_sec", 300.0))
         if env_cfg.get("docker_image"):
             base_image = str(env_cfg["docker_image"])
         if env_cfg.get("workdir"):
             workdir = str(env_cfg["workdir"])
+        if env_cfg.get("cpus") is not None:
+            cpus = float(env_cfg["cpus"])
+        if env_cfg.get("memory_mb") is not None:
+            memory_mb = _parse_memory_mb(env_cfg["memory_mb"])
+        elif env_cfg.get("memory") is not None:
+            memory_mb = _parse_memory_mb(env_cfg["memory"])
+        if env_cfg.get("storage_mb") is not None:
+            storage_mb = _parse_memory_mb(env_cfg["storage_mb"])
+        if env_cfg.get("gpus") is not None:
+            gpus = int(env_cfg["gpus"])
+        if env_cfg.get("allow_internet") is not None:
+            allow_internet = bool(env_cfg["allow_internet"])
+        env_vars = _coerce_str_dict(env_cfg.get("env"))
+
+        raw_vmode = str(verifier_cfg.get("environment_mode", "shared")).strip().lower()
+        if raw_vmode == "separate":
+            verifier_mode = "separate"
+        if verifier_cfg.get("docker_image"):
+            verifier_image = str(verifier_cfg["docker_image"])
+        verifier_env = _coerce_str_dict(verifier_cfg.get("env"))
+
+        raw_artifacts = meta.get("artifacts")
+        if raw_artifacts is None:
+            raw_artifacts = verifier_cfg.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            artifacts = tuple(str(a) for a in raw_artifacts if str(a).strip())
+        elif isinstance(raw_artifacts, str) and raw_artifacts.strip():
+            artifacts = (raw_artifacts.strip(),)
+
         instruction = str(meta.get("instruction", "")).strip()
     elif task_yaml.exists():
         meta = _parse_simple_yaml(task_yaml.read_text(encoding="utf-8"))
@@ -180,6 +268,18 @@ def load_terminal_bench_task(task_dir: str | Path) -> TerminalBenchTask:
             test_script = cand
             break
 
+    verifier_dockerfile: Path | None = None
+    for cand in (root / "tests" / "Dockerfile", root / "verifier" / "Dockerfile"):
+        if cand.exists():
+            verifier_dockerfile = cand
+            break
+
+    solution_script: Path | None = None
+    for cand in (root / "solution" / "solve.sh", root / "solution.sh"):
+        if cand.exists():
+            solution_script = cand
+            break
+
     return TerminalBenchTask(
         task_id=str(meta.get("task_id") or root.name),
         instruction=instruction,
@@ -188,10 +288,23 @@ def load_terminal_bench_task(task_dir: str | Path) -> TerminalBenchTask:
         docker_compose=docker_compose,
         test_script=test_script,
         tests_dir=tests_dir,
+        solution_script=solution_script,
         base_image=base_image,
         workdir=workdir,
         agent_timeout_seconds=agent_timeout,
         test_timeout_seconds=test_timeout,
+        build_timeout_seconds=build_timeout,
+        verifier_mode=verifier_mode,
+        verifier_dockerfile=verifier_dockerfile,
+        verifier_image=verifier_image,
+        verifier_env=verifier_env,
+        artifacts=artifacts,
+        cpus=cpus,
+        memory_mb=memory_mb,
+        storage_mb=storage_mb,
+        gpus=gpus,
+        allow_internet=allow_internet,
+        env_vars=env_vars,
         metadata=meta,
     )
 
@@ -492,6 +605,203 @@ def _parse_reward_value(text: str) -> float | None:
         return None
 
 
+def _parse_reward_json(text: str) -> float | None:
+    """Parse Harbor `reward.json` (e.g. `{"reward": 1.0}` or `{"score": 0.5}`)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, (int, float)):
+        return float(data)
+    if isinstance(data, dict):
+        for key in ("reward", "score", "value"):
+            if key in data and isinstance(data[key], (int, float)):
+                return float(data[key])
+        numeric_vals = [float(v) for v in data.values() if isinstance(v, (int, float))]
+        if len(numeric_vals) == 1:
+            return numeric_vals[0]
+    return None
+
+
+def _read_reward_from_dir(logs_dir: Path, *, default_exit_code: int) -> float:
+    reward_txt = logs_dir / "reward.txt"
+    if reward_txt.exists():
+        parsed = _parse_reward_value(reward_txt.read_text(encoding="utf-8"))
+        if parsed is not None:
+            return parsed
+    reward_json = logs_dir / "reward.json"
+    if reward_json.exists():
+        parsed = _parse_reward_json(reward_json.read_text(encoding="utf-8"))
+        if parsed is not None:
+            return parsed
+    return 1.0 if default_exit_code == 0 else 0.0
+
+
+def _strip_sentinel(buf: str, sentinel: str) -> tuple[str, int | None]:
+    """Remove sentinel marker line from `buf`; return `(clean_text, parsed_rc_or_None)`."""
+    idx = buf.find(sentinel)
+    if idx < 0:
+        return buf, None
+    before = buf[:idx]
+    if before.endswith("\n"):
+        before = before[:-1]
+    after = buf[idx + len(sentinel) :]
+    rc: int | None = None
+    if after.startswith(":"):
+        line = after[1:].splitlines()[0] if after[1:].splitlines() else ""
+        try:
+            rc = int(line.strip())
+        except ValueError:
+            rc = None
+    return before, rc
+
+
+class _PersistentShell:
+    """Stateful shell process preserving `cd`, env vars, and shell state across turns."""
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self._cmd = list(cmd)
+        self._cwd = cwd
+        self._env = env
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_started(self) -> subprocess.Popen[bytes]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                self._cmd,
+                cwd=str(self._cwd) if self._cwd is not None else None,
+                env=self._env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                start_new_session=True,
+            )
+        return self._proc
+
+    def _kill_proc(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    def exec(self, command: str, *, timeout: float = 30.0) -> CommandResult:
+        with self._lock:
+            proc = self._ensure_started()
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            sentinel = f"__METALRL_SENT_{uuid.uuid4().hex}__"
+            payload = (
+                f"{command}\n"
+                "__metalrl_rc=$?\n"
+                f"printf '\\n{sentinel}:%s\\n' \"$__metalrl_rc\"\n"
+                f"printf '\\n{sentinel}\\n' >&2\n"
+            ).encode("utf-8")
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+            except BrokenPipeError:
+                self._kill_proc()
+                proc = self._ensure_started()
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ, data="out")
+            sel.register(proc.stderr, selectors.EVENT_READ, data="err")
+            out_chunks: list[bytes] = []
+            err_chunks: list[bytes] = []
+            out_done = False
+            err_done = False
+            out_buf = ""
+            err_buf = ""
+            deadline = time.monotonic() + timeout
+            sentinel_bytes = sentinel.encode("utf-8")
+
+            try:
+                while not (out_done and err_done):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._kill_proc()
+                        return CommandResult(
+                            exit_code=124,
+                            stdout=b"".join(out_chunks).decode("utf-8", errors="replace"),
+                            stderr=b"".join(err_chunks).decode("utf-8", errors="replace"),
+                            timed_out=True,
+                        )
+                    events = sel.select(timeout=min(remaining, 0.1))
+                    if not events:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    for key, _ in events:
+                        chunk = os.read(key.fileobj.fileno(), 65536)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            if key.data == "out":
+                                out_done = True
+                            else:
+                                err_done = True
+                            continue
+                        if key.data == "out":
+                            out_chunks.append(chunk)
+                            if sentinel_bytes in b"".join(out_chunks[-2:]):
+                                out_buf = b"".join(out_chunks).decode("utf-8", errors="replace")
+                                pos = out_buf.find(sentinel)
+                                if pos >= 0 and "\n" in out_buf[pos:]:
+                                    out_done = True
+                                    sel.unregister(key.fileobj)
+                        else:
+                            err_chunks.append(chunk)
+                            if sentinel_bytes in b"".join(err_chunks[-2:]):
+                                err_buf = b"".join(err_chunks).decode("utf-8", errors="replace")
+                                pos = err_buf.find(sentinel)
+                                if pos >= 0 and "\n" in err_buf[pos:]:
+                                    err_done = True
+                                    sel.unregister(key.fileobj)
+            finally:
+                sel.close()
+
+            if not out_buf:
+                out_buf = b"".join(out_chunks).decode("utf-8", errors="replace")
+            if not err_buf:
+                err_buf = b"".join(err_chunks).decode("utf-8", errors="replace")
+            clean_out, parsed_rc = _strip_sentinel(out_buf, sentinel)
+            clean_err, _ = _strip_sentinel(err_buf, sentinel)
+            rc = parsed_rc if parsed_rc is not None else int(proc.returncode or 0)
+            return CommandResult(
+                exit_code=rc,
+                stdout=clean_out,
+                stderr=clean_err,
+                timed_out=False,
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill_proc()
+
+
 def _run_subprocess_group(
     cmd: list[str],
     *,
@@ -541,12 +851,15 @@ class LocalSubprocessSandbox(Sandbox):
         *,
         setup_timeout: float = 60.0,
         cleanup: bool = True,
+        persistent_shell: bool = False,
     ) -> None:
         self.task = task
         self.setup_timeout = setup_timeout
         self.cleanup = cleanup
+        self.persistent_shell = persistent_shell
         self._root_dir: Path | None = None
         self._work_dir: Path | None = None
+        self._shell: _PersistentShell | None = None
         self._closed = False
 
     @property
@@ -557,6 +870,7 @@ class LocalSubprocessSandbox(Sandbox):
 
     def _base_env(self) -> dict[str, str]:
         env = dict(os.environ)
+        env.update(self.task.env_vars)
         env["PYTHON_BIN"] = sys.executable
         py_dir = str(Path(sys.executable).parent)
         env["PATH"] = f"{py_dir}:{env.get('PATH', '')}"
@@ -582,8 +896,14 @@ class LocalSubprocessSandbox(Sandbox):
                     f"Setup script failed for {self.task.task_id} (rc={res.exit_code}): "
                     f"{res.stderr or res.stdout}"
                 )
+        if self.persistent_shell:
+            shell_bin = shutil.which("bash") or "sh"
+            cmd = [shell_bin, "--norc", "--noprofile"] if shell_bin.endswith("bash") else [shell_bin]
+            self._shell = _PersistentShell(cmd, cwd=self._work_dir, env=self._base_env())
 
     def exec(self, command: str, *, timeout: float = 30.0) -> CommandResult:
+        if self._shell is not None:
+            return self._shell.exec(command, timeout=timeout)
         return _run_subprocess_group(
             ["sh", "-c", command],
             cwd=self.workdir,
@@ -591,56 +911,91 @@ class LocalSubprocessSandbox(Sandbox):
             timeout=timeout,
         )
 
+    def _stage_local_artifact(self, artifact: str, src_work: Path, dst_work: Path) -> None:
+        """Copy a declared Harbor artifact from agent workspace to separate verifier workspace."""
+        rel = artifact.lstrip("/")
+        candidates = [src_work / rel]
+        # Strip leading workdir prefix (e.g. `/workspace/out.json` -> `out.json`, `/app/out.json`)
+        wd_prefix = self.task.workdir.strip("/")
+        if wd_prefix and rel.startswith(wd_prefix + "/"):
+            candidates.insert(0, src_work / rel[len(wd_prefix) + 1 :])
+        src: Path | None = None
+        for cand in candidates:
+            if cand.exists():
+                src = cand
+                break
+        if src is None:
+            return
+        rel_out = src.relative_to(src_work)
+        dst = dst_work / rel_out
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+
     def verify(self, task: TerminalBenchTask, *, timeout: float = 120.0) -> float:
         if self._root_dir is None or self._work_dir is None:
             return 0.0
         env = self._base_env()
+        env.update(task.verifier_env)
         logs_dir = self._root_dir / "logs" / "verifier"
         logs_dir.mkdir(parents=True, exist_ok=True)
         env["VERIFIER_LOGS_DIR"] = str(logs_dir)
 
-        if task.verify_script is not None:
-            res = _run_subprocess_group(
-                ["sh", "-c", task.verify_script],
-                cwd=self._work_dir,
-                env=env,
-                timeout=timeout,
-            )
-            reward_file = logs_dir / "reward.txt"
-            if reward_file.exists():
-                parsed = _parse_reward_value(reward_file.read_text(encoding="utf-8"))
-                if parsed is not None:
-                    return parsed
-            return 1.0 if res.exit_code == 0 else 0.0
+        verify_cwd = self._work_dir
+        sep_dir: Path | None = None
+        if task.verifier_mode == "separate":
+            if self._shell is not None:
+                self._shell.close()
+                self._shell = None
+            sep_dir = Path(tempfile.mkdtemp(prefix=f"metalrl_tb_verify_{task.task_id}_"))
+            verify_cwd = sep_dir / "workspace"
+            verify_cwd.mkdir(parents=True, exist_ok=True)
+            for art in task.artifacts:
+                self._stage_local_artifact(art, self._work_dir, verify_cwd)
+            env["HOME"] = str(verify_cwd)
+            env["WORKSPACE"] = str(verify_cwd)
 
-        if task.test_script is not None:
-            tests_copy = self._root_dir / "tests"
-            if task.tests_dir is not None and task.tests_dir.is_dir():
-                shutil.copytree(task.tests_dir, tests_copy, dirs_exist_ok=True)
-            else:
-                tests_copy.mkdir(parents=True, exist_ok=True)
-            script_dst = tests_copy / task.test_script.name
-            shutil.copy2(task.test_script, script_dst)
-            env["TEST_DIR"] = str(tests_copy)
-            res = _run_subprocess_group(
-                ["bash", str(script_dst)],
-                cwd=self._work_dir,
-                env=env,
-                timeout=timeout,
-            )
-            reward_file = logs_dir / "reward.txt"
-            if reward_file.exists():
-                parsed = _parse_reward_value(reward_file.read_text(encoding="utf-8"))
-                if parsed is not None:
-                    return parsed
-            return 1.0 if res.exit_code == 0 else 0.0
+        try:
+            if task.verify_script is not None:
+                res = _run_subprocess_group(
+                    ["sh", "-c", task.verify_script],
+                    cwd=verify_cwd,
+                    env=env,
+                    timeout=timeout,
+                )
+                return _read_reward_from_dir(logs_dir, default_exit_code=res.exit_code)
 
-        return 0.0
+            if task.test_script is not None:
+                tests_copy = (sep_dir or self._root_dir) / "tests"
+                if task.tests_dir is not None and task.tests_dir.is_dir():
+                    shutil.copytree(task.tests_dir, tests_copy, dirs_exist_ok=True)
+                else:
+                    tests_copy.mkdir(parents=True, exist_ok=True)
+                script_dst = tests_copy / task.test_script.name
+                shutil.copy2(task.test_script, script_dst)
+                env["TEST_DIR"] = str(tests_copy)
+                res = _run_subprocess_group(
+                    ["bash", str(script_dst)],
+                    cwd=verify_cwd,
+                    env=env,
+                    timeout=timeout,
+                )
+                return _read_reward_from_dir(logs_dir, default_exit_code=res.exit_code)
+
+            return 0.0
+        finally:
+            if sep_dir is not None and sep_dir.exists():
+                shutil.rmtree(sep_dir, ignore_errors=True)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
         if self.cleanup and self._root_dir is not None and self._root_dir.exists():
             shutil.rmtree(self._root_dir, ignore_errors=True)
 
@@ -659,8 +1014,24 @@ def _image_lock(tag: str) -> threading.Lock:
         return lock
 
 
+def _build_resource_run_flags(task: TerminalBenchTask) -> tuple[str, ...]:
+    """Translate Harbor `task.toml` `[environment]` resource limits into container CLI flags."""
+    flags: list[str] = []
+    if task.cpus is not None and task.cpus > 0:
+        flags.extend(["--cpus", f"{task.cpus:g}"])
+    if task.memory_mb is not None and task.memory_mb > 0:
+        flags.extend(["--memory", f"{task.memory_mb}m"])
+    if task.allow_internet is False:
+        flags.extend(["--network", "none"])
+    if task.gpus is not None and task.gpus > 0:
+        flags.extend(["--gpus", str(task.gpus)])
+    for k in sorted(task.env_vars):
+        flags.extend(["-e", f"{k}={task.env_vars[k]}"])
+    return tuple(flags)
+
+
 class ContainerPool:
-    """Thread-safe standby pool of pre-started Podman/Docker containers per `(image, workdir)`.
+    """Thread-safe standby pool of pre-started Podman/Docker containers per `(image, workdir, flags)`.
 
     Eliminates container cold-start latency during concurrent Agentic RL rollouts by keeping
     `pool_size` idle containers ready and replenishing asynchronously after checkout.
@@ -677,19 +1048,23 @@ class ContainerPool:
         self.pool_size = max(0, int(pool_size))
         self.setup_timeout = setup_timeout
         self._lock = threading.Lock()
-        self._queues: dict[tuple[str, str], queue.Queue[str]] = {}
+        self._queues: dict[tuple[str, str, tuple[str, ...]], queue.Queue[str]] = {}
         self._closed = False
         atexit.register(self.close)
 
-    def _spawn_container(self, image: str, workdir: str) -> str:
+    def _spawn_container(
+        self,
+        image: str,
+        workdir: str,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> str:
         res = _run_subprocess_group(
             [
                 self.runtime,
                 "run",
                 "-d",
                 "--rm",
-                "-w",
-                workdir,
+                *extra_run_flags,
                 image,
                 "sh",
                 "-c",
@@ -703,8 +1078,13 @@ class ContainerPool:
             )
         return res.stdout.strip().splitlines()[-1].strip()
 
-    def _queue_for(self, image: str, workdir: str) -> queue.Queue[str]:
-        key = (image, workdir)
+    def _queue_for(
+        self,
+        image: str,
+        workdir: str,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> queue.Queue[str]:
+        key = (image, workdir, tuple(extra_run_flags))
         with self._lock:
             q = self._queues.get(key)
             if q is None:
@@ -712,10 +1092,25 @@ class ContainerPool:
                 self._queues[key] = q
             return q
 
-    def _replenish_async(self, image: str, workdir: str) -> None:
+    def _call_spawn(
+        self,
+        image: str,
+        workdir: str,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> str:
+        if extra_run_flags:
+            return self._spawn_container(image, workdir, extra_run_flags)
+        return self._spawn_container(image, workdir)
+
+    def _replenish_async(
+        self,
+        image: str,
+        workdir: str,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> None:
         if self._closed or self.pool_size <= 0:
             return
-        q = self._queue_for(image, workdir)
+        q = self._queue_for(image, workdir, extra_run_flags)
         if q.qsize() >= self.pool_size:
             return
 
@@ -723,7 +1118,7 @@ class ContainerPool:
             if self._closed or q.qsize() >= self.pool_size:
                 return
             try:
-                cid = self._spawn_container(image, workdir)
+                cid = self._call_spawn(image, workdir, extra_run_flags)
             except Exception:  # noqa: BLE001
                 return
             if self._closed:
@@ -733,15 +1128,22 @@ class ContainerPool:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def warm(self, image: str, workdir: str, count: int | None = None) -> int:
+    def warm(
+        self,
+        image: str,
+        workdir: str,
+        count: int | None = None,
+        *,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> int:
         """Synchronously pre-start up to `count` (default `pool_size`) standby containers."""
         if self._closed:
             return 0
         target = self.pool_size if count is None else max(0, int(count))
-        q = self._queue_for(image, workdir)
+        q = self._queue_for(image, workdir, extra_run_flags)
         created = 0
         while q.qsize() < target and not self._closed:
-            cid = self._spawn_container(image, workdir)
+            cid = self._call_spawn(image, workdir, extra_run_flags)
             if self._closed:
                 self._force_rm(cid)
                 break
@@ -749,16 +1151,22 @@ class ContainerPool:
             created += 1
         return created
 
-    def acquire(self, image: str, workdir: str) -> str:
+    def acquire(
+        self,
+        image: str,
+        workdir: str,
+        *,
+        extra_run_flags: tuple[str, ...] = (),
+    ) -> str:
         """Check out a warm standby container if available, else start one on demand."""
-        q = self._queue_for(image, workdir)
+        q = self._queue_for(image, workdir, extra_run_flags)
         try:
             cid = q.get_nowait()
-            self._replenish_async(image, workdir)
+            self._replenish_async(image, workdir, extra_run_flags)
             return cid
         except queue.Empty:
-            cid = self._spawn_container(image, workdir)
-            self._replenish_async(image, workdir)
+            cid = self._call_spawn(image, workdir, extra_run_flags)
+            self._replenish_async(image, workdir, extra_run_flags)
             return cid
 
     def _force_rm(self, cid: str) -> None:
@@ -790,7 +1198,7 @@ class ContainerPool:
 
 
 class ContainerSandbox(Sandbox):
-    """Podman/Docker container sandbox for real Terminal-Bench 1.0 & 2.0/Harbor tasks."""
+    """Podman/Docker container sandbox for Terminal-Bench 1.0, 2.0, & 4.1/Harbor tasks."""
 
     def __init__(
         self,
@@ -802,6 +1210,7 @@ class ContainerSandbox(Sandbox):
         setup_timeout: float = 120.0,
         cleanup: bool = True,
         pool: ContainerPool | None = None,
+        persistent_shell: bool = False,
     ) -> None:
         self.task = task
         self.runtime = runtime
@@ -809,45 +1218,65 @@ class ContainerSandbox(Sandbox):
         self.workdir = workdir or task.workdir or "/workspace"
         self.setup_timeout = setup_timeout
         self.cleanup = cleanup
+        self.persistent_shell = persistent_shell
         self._pool = pool
         self._container_id: str | None = None
+        self._shell: _PersistentShell | None = None
         self._closed = False
+
+    def _build_dockerfile(self, dockerfile: Path, *, suffix: str = "") -> str:
+        ctx_dir = dockerfile.parent
+        digest = hashlib.sha1(str(dockerfile).encode("utf-8")).hexdigest()[:10]
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.task.task_id)
+        tag = f"metalrl-tb-{safe_id.lower()}{suffix}:{digest}"
+        with _image_lock(tag):
+            if tag not in _BUILT_IMAGES:
+                res = _run_subprocess_group(
+                    [
+                        self.runtime,
+                        "build",
+                        "-t",
+                        tag,
+                        "-f",
+                        str(dockerfile),
+                        str(ctx_dir),
+                    ],
+                    timeout=max(self.setup_timeout, self.task.build_timeout_seconds),
+                )
+                if res.exit_code != 0:
+                    raise RuntimeError(
+                        f"{self.runtime} build failed for {self.task.task_id} ({dockerfile}): "
+                        f"{res.stderr or res.stdout}"
+                    )
+                _BUILT_IMAGES.add(tag)
+        return tag
 
     def _ensure_image(self) -> str:
         if self.image_override:
             return self.image_override
         if self.task.dockerfile is not None:
-            ctx_dir = self.task.dockerfile.parent
-            digest = hashlib.sha1(str(self.task.dockerfile).encode("utf-8")).hexdigest()[:10]
-            safe_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.task.task_id)
-            tag = f"metalrl-tb-{safe_id.lower()}:{digest}"
-            with _image_lock(tag):
-                if tag not in _BUILT_IMAGES:
-                    res = _run_subprocess_group(
-                        [
-                            self.runtime,
-                            "build",
-                            "-t",
-                            tag,
-                            "-f",
-                            str(self.task.dockerfile),
-                            str(ctx_dir),
-                        ],
-                        timeout=max(self.setup_timeout, 300.0),
-                    )
-                    if res.exit_code != 0:
-                        raise RuntimeError(
-                            f"{self.runtime} build failed for {self.task.task_id}: "
-                            f"{res.stderr or res.stdout}"
-                        )
-                    _BUILT_IMAGES.add(tag)
-            return tag
+            return self._build_dockerfile(self.task.dockerfile)
         return self.task.base_image or "python:3.12-slim"
+
+    def _ensure_verifier_image(self, task: TerminalBenchTask) -> str:
+        if task.verifier_image:
+            return task.verifier_image
+        if task.verifier_dockerfile is not None:
+            return self._build_dockerfile(task.verifier_dockerfile, suffix="-verifier")
+        return self._ensure_image()
+
+    def _run_flags(self) -> tuple[str, ...]:
+        return _build_resource_run_flags(self.task)
 
     def start(self) -> None:
         image = self._ensure_image()
+        run_flags = self._run_flags()
         if self._pool is not None:
-            self._container_id = self._pool.acquire(image, self.workdir)
+            self._container_id = self._pool.acquire(
+                image,
+                self.workdir,
+                extra_run_flags=run_flags,
+            )
         else:
             res = _run_subprocess_group(
                 [
@@ -855,8 +1284,7 @@ class ContainerSandbox(Sandbox):
                     "run",
                     "-d",
                     "--rm",
-                    "-w",
-                    self.workdir,
+                    *run_flags,
                     image,
                     "sh",
                     "-c",
@@ -871,37 +1299,185 @@ class ContainerSandbox(Sandbox):
                 )
             self._container_id = res.stdout.strip().splitlines()[-1].strip()
         if self.task.setup_script:
-            setup_res = self.exec(self.task.setup_script, timeout=self.setup_timeout)
+            setup_res = self._exec_in(
+                self._container_id, self.task.setup_script, timeout=self.setup_timeout
+            )
             if setup_res.exit_code != 0:
                 raise RuntimeError(
                     f"Setup script failed in container for {self.task.task_id}: "
                     f"{setup_res.stderr or setup_res.stdout}"
                 )
+        if self.persistent_shell:
+            self._shell = _PersistentShell(
+                [self.runtime, "exec", "-i", "-w", self.workdir, self._container_id, "sh"]
+            )
+
+    def _exec_in(
+        self,
+        container_id: str,
+        command: str,
+        *,
+        timeout: float = 30.0,
+        env_vars: dict[str, str] | None = None,
+        workdir: str | None = None,
+    ) -> CommandResult:
+        cmd = [self.runtime, "exec"]
+        wd = workdir or self.workdir
+        if wd:
+            cmd.extend(["-w", wd])
+        if env_vars:
+            for k in sorted(env_vars):
+                cmd.extend(["-e", f"{k}={env_vars[k]}"])
+        cmd.extend([container_id, "sh", "-c", command])
+        return _run_subprocess_group(cmd, timeout=timeout)
 
     def exec(self, command: str, *, timeout: float = 30.0) -> CommandResult:
         if not self._container_id:
             raise RuntimeError("ContainerSandbox has not been started")
-        return _run_subprocess_group(
-            [self.runtime, "exec", "-w", self.workdir, self._container_id, "sh", "-c", command],
-            timeout=timeout,
-        )
+        if self._shell is not None:
+            return self._shell.exec(command, timeout=timeout)
+        return self._exec_in(self._container_id, command, timeout=timeout)
 
-    def _copy_in(self, src: Path, dst: str) -> None:
-        assert self._container_id is not None
+    def _copy_in(self, src: Path, dst: str, *, container_id: str | None = None) -> None:
+        cid = container_id or self._container_id
+        assert cid is not None
         res = _run_subprocess_group(
-            [self.runtime, "cp", str(src), f"{self._container_id}:{dst}"],
+            [self.runtime, "cp", str(src), f"{cid}:{dst}"],
             timeout=30.0,
         )
         if res.exit_code != 0:
             raise RuntimeError(f"{self.runtime} cp failed ({src} -> {dst}): {res.stderr}")
 
+    def _copy_out(self, src: str, dst: Path, *, container_id: str | None = None) -> bool:
+        cid = container_id or self._container_id
+        assert cid is not None
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        res = _run_subprocess_group(
+            [self.runtime, "cp", f"{cid}:{src}", str(dst)],
+            timeout=30.0,
+        )
+        return res.exit_code == 0
+
+    def _force_rm_container(self, container_id: str) -> None:
+        try:
+            subprocess.run(
+                [self.runtime, "rm", "-f", container_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15.0,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    def _verify_separate(self, task: TerminalBenchTask, *, timeout: float = 120.0) -> float:
+        """Harbor 4.1 `environment_mode = 'separate'` isolated verifier execution."""
+        assert self._container_id is not None
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
+
+        stage_root = Path(tempfile.mkdtemp(prefix=f"metalrl_tb_art_{task.task_id}_"))
+        verifier_cid: str | None = None
+        try:
+            # 1. Extract declared artifacts from the agent container before tearing it down.
+            staged_artifacts: list[tuple[Path, str]] = []
+            for idx, artifact in enumerate(task.artifacts):
+                art_path = artifact.strip()
+                if not art_path:
+                    continue
+                if not art_path.startswith("/"):
+                    art_path = f"{self.workdir.rstrip('/')}/{art_path}"
+                host_dst = stage_root / f"art_{idx}" / Path(art_path).name
+                if self._copy_out(art_path, host_dst, container_id=self._container_id):
+                    staged_artifacts.append((host_dst, art_path))
+
+            # 2. Halt and remove agent container prior to verification (Harbor isolation).
+            if self.cleanup:
+                self._force_rm_container(self._container_id)
+                self._container_id = None
+
+            # 3. Provision pristine verifier container from `tests/Dockerfile` or verifier image.
+            verifier_image = self._ensure_verifier_image(task)
+            res = _run_subprocess_group(
+                [
+                    self.runtime,
+                    "run",
+                    "-d",
+                    "--rm",
+                    verifier_image,
+                    "sh",
+                    "-c",
+                    "mkdir -p /tests /logs/verifier && sleep infinity",
+                ],
+                timeout=self.setup_timeout,
+            )
+            if res.exit_code != 0 or not res.stdout.strip():
+                raise RuntimeError(
+                    f"{self.runtime} run failed for verifier {task.task_id}: "
+                    f"{res.stderr or res.stdout}"
+                )
+            verifier_cid = res.stdout.strip().splitlines()[-1].strip()
+
+            # 4. Upload staged artifacts to their exact absolute paths in the verifier container.
+            for host_src, target_abs in staged_artifacts:
+                parent_dir = str(Path(target_abs).parent)
+                self._exec_in(verifier_cid, f"mkdir -p '{parent_dir}'", timeout=15.0)
+                self._copy_in(host_src, target_abs, container_id=verifier_cid)
+
+            # 5. If no dedicated verifier Dockerfile baked `/tests/`, copy tests in.
+            if task.verifier_dockerfile is None and task.tests_dir is not None and task.tests_dir.is_dir():
+                for child in task.tests_dir.iterdir():
+                    self._copy_in(child, "/tests/", container_id=verifier_cid)
+
+            # 6. Execute verifier script and parse reward.txt / reward.json.
+            v_env = dict(task.verifier_env)
+            if task.verify_script is not None:
+                run_res = self._exec_in(
+                    verifier_cid, task.verify_script, timeout=timeout, env_vars=v_env
+                )
+                return self._read_container_reward(
+                    default_exit_code=run_res.exit_code, container_id=verifier_cid
+                )
+
+            if task.test_script is not None:
+                if task.verifier_dockerfile is None:
+                    self._copy_in(
+                        task.test_script,
+                        f"/tests/{task.test_script.name}",
+                        container_id=verifier_cid,
+                    )
+                v_env.setdefault("TEST_DIR", "/tests")
+                run_res = self._exec_in(
+                    verifier_cid,
+                    f"bash /tests/{task.test_script.name}",
+                    timeout=timeout,
+                    env_vars=v_env,
+                )
+                return self._read_container_reward(
+                    default_exit_code=run_res.exit_code, container_id=verifier_cid
+                )
+
+            return 0.0
+        finally:
+            if verifier_cid is not None:
+                self._force_rm_container(verifier_cid)
+            if stage_root.exists():
+                shutil.rmtree(stage_root, ignore_errors=True)
+
     def verify(self, task: TerminalBenchTask, *, timeout: float = 120.0) -> float:
         if not self._container_id:
             return 0.0
-        self.exec("mkdir -p /tests /logs/verifier", timeout=15.0)
+        if task.verifier_mode == "separate":
+            return self._verify_separate(task, timeout=timeout)
+
+        self._exec_in(self._container_id, "mkdir -p /tests /logs/verifier", timeout=15.0)
+        v_env = dict(task.verifier_env)
 
         if task.verify_script is not None:
-            res = self.exec(task.verify_script, timeout=timeout)
+            res = self._exec_in(
+                self._container_id, task.verify_script, timeout=timeout, env_vars=v_env
+            )
             return self._read_container_reward(default_exit_code=res.exit_code)
 
         if task.tests_dir is not None and task.tests_dir.is_dir():
@@ -910,36 +1486,49 @@ class ContainerSandbox(Sandbox):
 
         if task.test_script is not None:
             self._copy_in(task.test_script, f"/tests/{task.test_script.name}")
-            res = self.exec(
-                f"TEST_DIR=/tests bash /tests/{task.test_script.name}",
+            v_env.setdefault("TEST_DIR", "/tests")
+            res = self._exec_in(
+                self._container_id,
+                f"bash /tests/{task.test_script.name}",
                 timeout=timeout,
+                env_vars=v_env,
             )
             return self._read_container_reward(default_exit_code=res.exit_code)
 
         return 0.0
 
-    def _read_container_reward(self, *, default_exit_code: int) -> float:
-        chk = self.exec("cat /logs/verifier/reward.txt 2>/dev/null || true", timeout=10.0)
-        parsed = _parse_reward_value(chk.stdout)
+    def _read_container_reward(
+        self,
+        *,
+        default_exit_code: int,
+        container_id: str | None = None,
+    ) -> float:
+        cid = container_id or self._container_id
+        if not cid:
+            return 1.0 if default_exit_code == 0 else 0.0
+        chk_txt = self._exec_in(
+            cid, "cat /logs/verifier/reward.txt 2>/dev/null || true", timeout=10.0
+        )
+        parsed = _parse_reward_value(chk_txt.stdout)
         if parsed is not None:
             return parsed
+        chk_json = self._exec_in(
+            cid, "cat /logs/verifier/reward.json 2>/dev/null || true", timeout=10.0
+        )
+        parsed_json = _parse_reward_json(chk_json.stdout)
+        if parsed_json is not None:
+            return parsed_json
         return 1.0 if default_exit_code == 0 else 0.0
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
         if self.cleanup and self._container_id:
-            try:
-                subprocess.run(
-                    [self.runtime, "rm", "-f", self._container_id],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=15.0,
-                    check=False,
-                )
-            except (subprocess.SubprocessError, OSError):
-                pass
+            self._force_rm_container(self._container_id)
             self._container_id = None
 
 
@@ -1065,12 +1654,12 @@ class TerminalBenchEnvironment(Environment):
         )
 
     def prewarm(self, tasks: Sequence[TerminalBenchTask] | None = None) -> int:
-        """Build images and pre-warm standby containers for the given tasks."""
+        """Build agent/verifier images and pre-warm standby containers for the given tasks."""
         if self._container_pool is None:
             return 0
         target_tasks = list(tasks) if tasks is not None else list(self._tasks_by_id.values())
         warmed = 0
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, str, tuple[str, ...]]] = set()
         for task in target_tasks:
             sb = ContainerSandbox(
                 task,
@@ -1078,13 +1667,17 @@ class TerminalBenchEnvironment(Environment):
                 image_override=self.config.image_override,
                 workdir=self.config.workdir,
                 setup_timeout=self.config.setup_timeout_seconds,
+                persistent_shell=self.config.persistent_shell,
             )
             img = sb._ensure_image()
-            key = (img, sb.workdir)
+            if task.verifier_mode == "separate" and task.verifier_dockerfile is not None:
+                sb._ensure_verifier_image(task)
+            run_flags = sb._run_flags()
+            key = (img, sb.workdir, run_flags)
             if key in seen:
                 continue
             seen.add(key)
-            warmed += self._container_pool.warm(img, sb.workdir)
+            warmed += self._container_pool.warm(img, sb.workdir, extra_run_flags=run_flags)
         return warmed
 
     def close(self) -> None:
@@ -1121,6 +1714,7 @@ class TerminalBenchEnvironment(Environment):
                 task,
                 setup_timeout=self.config.setup_timeout_seconds,
                 cleanup=self.config.cleanup,
+                persistent_shell=self.config.persistent_shell,
             )
 
         if req_runtime in ("podman", "docker"):
@@ -1137,6 +1731,7 @@ class TerminalBenchEnvironment(Environment):
                 setup_timeout=self.config.setup_timeout_seconds,
                 cleanup=self.config.cleanup,
                 pool=self._container_pool,
+                persistent_shell=self.config.persistent_shell,
             )
 
         # runtime == "auto": prefer container when available, fall back to local for inline tasks
@@ -1149,6 +1744,7 @@ class TerminalBenchEnvironment(Environment):
                 setup_timeout=self.config.setup_timeout_seconds,
                 cleanup=self.config.cleanup,
                 pool=self._container_pool,
+                persistent_shell=self.config.persistent_shell,
             )
         if task.dockerfile is not None:
             raise RuntimeError(
@@ -1160,6 +1756,7 @@ class TerminalBenchEnvironment(Environment):
             task,
             setup_timeout=self.config.setup_timeout_seconds,
             cleanup=self.config.cleanup,
+            persistent_shell=self.config.persistent_shell,
         )
 
     def create_session(self, prompt: PromptItem, episode_index: int = 0) -> EnvSession:

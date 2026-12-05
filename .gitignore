@@ -20,6 +20,9 @@ htmlcov/
 checkpoints/
 outputs/
 logs/
+runs/
+data/
+video/
 benchmarks/results/
 wandb/
 *.safetensors

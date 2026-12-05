@@ -13,6 +13,14 @@ from metalrl.models.mlx_lm_model import (
     format_mlx_lm_prompt,
     load_mlx_lm_model,
 )
+from metalrl.models.qwen4_loop import (
+    AdaptiveDepthRouter,
+    LoopAdapterConfig,
+    LoopedQwen4LanguageModel,
+    LoopedQwen4Learner,
+    Qwen4LoopSidecar,
+    load_looped_qwen4_35b,
+)
 from metalrl.models.qwen4_moe import (
     Qwen4FullParamLearner,
     Qwen4TextRolloutEngine,
@@ -27,12 +35,18 @@ from metalrl.models.unlimited_svg import (
 )
 
 __all__ = [
+    "AdaptiveDepthRouter",
     "Inkling2MiniLearner",
     "Inkling2MiniRolloutEngine",
+    "LoopAdapterConfig",
+    "LoopedQwen4LanguageModel",
+    "LoopedQwen4Learner",
     "MLXLMLearner",
     "MLXLMRolloutEngine",
     "Qwen4FullParamLearner",
+    "Qwen4LoopSidecar",
     "Qwen4TextRolloutEngine",
+    "load_looped_qwen4_35b",
     "UnlimitedSVGLearner",
     "UnlimitedSVGRolloutEngine",
     "dequantize_inkling2_experts",

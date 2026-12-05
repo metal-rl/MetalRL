@@ -213,6 +213,7 @@ class EnvConfig:
     workdir: str = "/workspace"
     cleanup: bool = True
     prewarm_containers: int = 0
+    persistent_shell: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
@@ -764,6 +765,7 @@ class TrainConfig:
                 "workdir": self.env.workdir,
                 "cleanup": self.env.cleanup,
                 "prewarm_containers": self.env.prewarm_containers,
+                "persistent_shell": self.env.persistent_shell,
                 "extra": dict(self.env.extra),
             },
             "metalrl": {

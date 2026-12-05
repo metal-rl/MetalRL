@@ -383,7 +383,7 @@ def chunked_rlvr_head_backward(
             mx.eval(l_c, gh_c, grad_w_acc, *m_c.values())
             del gw_c
         else:
-            (gh_c,) = grads_c
+            gh_c = grads_c[0] if isinstance(grads_c, tuple) else grads_c
             mx.eval(l_c, gh_c, *m_c.values())
 
         grad_h_parts.append(gh_c)

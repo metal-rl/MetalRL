@@ -1,0 +1,968 @@
+"""Looped-Qwen4-35B-A3B (Open-Channel v4 Sidecar + Adaptive Depth) for MetalRL.
+
+Implements bit-exact Open-Channel v4 (`delta_rms_match=True`, `s_hat_mode="rms_match"`)
+recurrent depth looping compatible with `sliderforthewin/Looped-Qwen4-35B-A3B`
+(`mlx/default_t3` / `mlx/default_t2` sidecars), paired with a lightweight trainable
+`AdaptiveDepthRouter` for turn/episode-level depth selection (`T in {1, 2, 3}`) under RLVR.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx.utils import tree_map
+
+from metalrl.config import TrainConfig
+from metalrl.distributed import DistContext
+from metalrl.loss import chunked_rlvr_head_backward
+from metalrl.models.qwen4_moe import _differentiable_qwen4, load_qwen4_35b
+from metalrl.optim import HybridMuonAdamW
+from metalrl.rollout.decoding import slice_trajectory_for_training
+from metalrl.trainer import Learner
+from metalrl.types import RolloutBatch, Trajectory
+
+RMS_EPS = 1e-6
+
+
+def rms_match(src: mx.array, ref: mx.array, eps: float = RMS_EPS) -> mx.array:
+    """Match per-stream RMS of `src` to `ref` along the last axis in FP32."""
+    src_f = src.astype(mx.float32)
+    ref_f = ref.astype(mx.float32)
+    src_rms = mx.sqrt(mx.mean(src_f * src_f, axis=-1, keepdims=True) + eps)
+    ref_rms = mx.sqrt(mx.mean(ref_f * ref_f, axis=-1, keepdims=True) + eps)
+    return src_f * (ref_rms / src_rms)
+
+
+@dataclass(frozen=True)
+class LoopAdapterConfig:
+    """Configuration parsed from `loop_adapter_mlx.json`."""
+
+    num_passes: int = 3
+    core_start: int = 12
+    core_end: int = 28
+    hc_count: int = 4
+    hidden_size: int = 2048
+    mixer_layers: tuple[int, ...] = (15, 19, 23, 27)
+    mixer_source: str = "core_exit"
+    s_hat_mode: str = "rms_match"
+    delta_rms_match: bool = True
+    rank: int = 128
+
+    @property
+    def core_len(self) -> int:
+        return self.core_end - self.core_start
+
+    @property
+    def stream_dim(self) -> int:
+        return self.hc_count * self.hidden_size
+
+    @classmethod
+    def from_json(cls, path: Path) -> LoopAdapterConfig:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls(
+            num_passes=int(raw.get("num_passes", 3)),
+            core_start=int(raw.get("core_start", 12)),
+            core_end=int(raw.get("core_end", 28)),
+            hc_count=int(raw.get("hc_count", 4)),
+            hidden_size=int(raw.get("hidden_size", 2048)),
+            mixer_layers=tuple(int(x) for x in raw.get("mixer_layers", [15, 19, 23, 27])),
+            mixer_source=str(raw.get("mixer_source", "core_exit")),
+            s_hat_mode=str(raw.get("s_hat_mode", "rms_match")),
+            delta_rms_match=bool(raw.get("delta_rms_match", True)),
+            rank=int(raw.get("rank", 128)),
+        )
+
+
+class GroupedRMSNorm(nn.Module):
+    """Per-stream grouped RMSNorm matching `Qwen4ExpTextRMSNorm` (`1.0 + weight`)."""
+
+    def __init__(self, hc_count: int, hidden_size: int, eps: float = RMS_EPS) -> None:
+        super().__init__()
+        self.weight = mx.zeros((hc_count, hidden_size), dtype=mx.float32)
+        self.eps = eps
+
+    def __call__(self, x4: mx.array) -> mx.array:
+        xf = x4.astype(mx.float32)
+        inv_rms = mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + self.eps)
+        return xf * inv_rms * (1.0 + self.weight.astype(mx.float32))
+
+
+class Qwen4WorkspaceEntry(nn.Module):
+    """Open-Channel v4 4-stream recurrent entry gate at `core_start`."""
+
+    def __init__(
+        self,
+        hc_count: int = 4,
+        hidden_size: int = 2048,
+        rank: int = 128,
+        max_extra_passes: int = 2,
+        s_hat_mode: str = "rms_match",
+        delta_rms_match: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.stream_dim = hc_count * hidden_size
+        self.rank = rank
+        self.max_extra_passes = max_extra_passes
+        self.s_hat_mode = s_hat_mode
+        self.delta_rms_match = delta_rms_match
+
+        self.norm_a = GroupedRMSNorm(hc_count, hidden_size)
+        self.norm_s = GroupedRMSNorm(hc_count, hidden_size)
+        self.entry_a_t = mx.zeros((2 * self.stream_dim, rank), dtype=mx.bfloat16)
+        self.entry_b_t = mx.zeros((rank, self.stream_dim), dtype=mx.bfloat16)
+        # Pre-folded per-pass tanh gates indexed by (pass_idx - 1) in [0, max_extra_passes - 1]
+        self.gs_tanh = mx.zeros((max_extra_passes, hc_count, hidden_size), dtype=mx.float32)
+        self.gm_tanh = mx.zeros((max_extra_passes, hc_count, hidden_size), dtype=mx.float32)
+
+    def __call__(self, anchor: mx.array, s_prev: mx.array, pass_idx: int) -> mx.array:
+        slot = min(max(pass_idx - 1, 0), self.max_extra_passes - 1)
+        orig_dtype = anchor.dtype
+        prefix = anchor.shape[:-1]
+        af = anchor.reshape(*prefix, self.hc_count, self.hidden_size).astype(mx.float32)
+        sf = s_prev.reshape(*prefix, self.hc_count, self.hidden_size).astype(mx.float32)
+        ref_af = mx.stop_gradient(af) if self.delta_rms_match else af
+
+        na = self.norm_a(af)
+        ns = self.norm_s(sf)
+        if self.s_hat_mode == "mul_ref_rms":
+            s_hat = ns * mx.sqrt(mx.mean(ref_af * ref_af, axis=-1, keepdims=True) + RMS_EPS)
+        else:
+            s_hat = rms_match(ns, ref_af, eps=RMS_EPS)
+
+        cat_flat = mx.concatenate(
+            [ns.reshape(*prefix, self.stream_dim), na.reshape(*prefix, self.stream_dim)], axis=-1
+        ).astype(self.entry_a_t.dtype)
+        delta = ((cat_flat @ self.entry_a_t) @ self.entry_b_t).astype(mx.float32)
+        delta4 = delta.reshape(*prefix, self.hc_count, self.hidden_size)
+
+        gs_eff = self.gs_tanh[slot].astype(mx.float32)
+        gm_eff = self.gm_tanh[slot].astype(mx.float32)
+        if self.delta_rms_match:
+            delta_scaled = rms_match(delta4, ref_af, eps=RMS_EPS)
+            out = af + gs_eff * (s_hat - af) + gm_eff * delta_scaled
+        else:
+            out = af + gs_eff * (s_hat - af) + gm_eff * delta4
+        return out.reshape(*prefix, self.stream_dim).astype(orig_dtype)
+
+
+class Qwen4CrossPassMixer(nn.Module):
+    """Open-Channel v4 4-stream cross-pass residual bridge at QSA macro-block boundaries."""
+
+    def __init__(
+        self,
+        hc_count: int = 4,
+        hidden_size: int = 2048,
+        rank: int = 128,
+        max_extra_passes: int = 2,
+        delta_rms_match: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+        self.stream_dim = hc_count * hidden_size
+        self.rank = rank
+        self.max_extra_passes = max_extra_passes
+        self.delta_rms_match = delta_rms_match
+
+        self.norm = GroupedRMSNorm(hc_count, hidden_size)
+        self.mix_a_t = mx.zeros((self.stream_dim, rank), dtype=mx.bfloat16)
+        self.mix_b_t = mx.zeros((rank, self.stream_dim), dtype=mx.bfloat16)
+        self.gamma_tanh = mx.zeros((max_extra_passes, hc_count, hidden_size), dtype=mx.float32)
+        self.one_plus_dkappa_tanh = mx.ones(
+            (max_extra_passes, hc_count, hidden_size), dtype=mx.float32
+        )
+
+    def __call__(self, x: mx.array, m_prev: mx.array, pass_idx: int) -> mx.array:
+        slot = min(max(pass_idx - 1, 0), self.max_extra_passes - 1)
+        orig_dtype = x.dtype
+        prefix = x.shape[:-1]
+        m4 = m_prev.reshape(*prefix, self.hc_count, self.hidden_size)
+        u_flat = self.norm(m4).reshape(*prefix, self.stream_dim).astype(self.mix_a_t.dtype)
+        delta4 = ((u_flat @ self.mix_a_t) @ self.mix_b_t).astype(mx.float32).reshape(
+            *prefix, self.hc_count, self.hidden_size
+        )
+        x4 = x.reshape(*prefix, self.hc_count, self.hidden_size).astype(mx.float32)
+        g_eff = self.gamma_tanh[slot].astype(mx.float32)
+        scale_eff = self.one_plus_dkappa_tanh[slot].astype(mx.float32)
+        if self.delta_rms_match:
+            delta_scaled = rms_match(delta4, mx.stop_gradient(x4), eps=RMS_EPS)
+            out = scale_eff * x4 + g_eff * delta_scaled
+        else:
+            out = scale_eff * x4 + g_eff * delta4
+        return out.reshape(*prefix, self.stream_dim).astype(orig_dtype)
+
+
+class Qwen4LoopSidecar(nn.Module):
+    """Complete Open-Channel v4 sidecar for Qwen4-35B-A3B (`mlx/default_t3`)."""
+
+    def __init__(self, cfg: LoopAdapterConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        max_extra = max(1, cfg.num_passes - 1)
+        self.workspace_entry = Qwen4WorkspaceEntry(
+            hc_count=cfg.hc_count,
+            hidden_size=cfg.hidden_size,
+            rank=cfg.rank,
+            max_extra_passes=max_extra,
+            s_hat_mode=cfg.s_hat_mode,
+            delta_rms_match=cfg.delta_rms_match,
+        )
+        self.mixers: dict[str, Qwen4CrossPassMixer] = {
+            f"l{lid}": Qwen4CrossPassMixer(
+                hc_count=cfg.hc_count,
+                hidden_size=cfg.hidden_size,
+                rank=cfg.rank,
+                max_extra_passes=max_extra,
+                delta_rms_match=cfg.delta_rms_match,
+            )
+            for lid in cfg.mixer_layers
+        }
+
+    @classmethod
+    def from_dir(cls, sidecar_dir: str | Path) -> Qwen4LoopSidecar:
+        root = Path(sidecar_dir)
+        cfg_path = root / "loop_adapter_mlx.json"
+        weights_path = root / "loop_adapter_mlx.safetensors"
+        cfg = LoopAdapterConfig.from_json(cfg_path)
+        w = mx.load(str(weights_path))
+        # Infer rank directly from entry_a_t if present
+        if "workspace_entry.entry_a_t" in w:
+            rank = int(w["workspace_entry.entry_a_t"].shape[1])
+            cfg = LoopAdapterConfig(
+                num_passes=cfg.num_passes,
+                core_start=cfg.core_start,
+                core_end=cfg.core_end,
+                hc_count=cfg.hc_count,
+                hidden_size=cfg.hidden_size,
+                mixer_layers=cfg.mixer_layers,
+                mixer_source=cfg.mixer_source,
+                s_hat_mode=cfg.s_hat_mode,
+                delta_rms_match=cfg.delta_rms_match,
+                rank=rank,
+            )
+        sidecar = cls(cfg)
+        sidecar.load_sidecar_weights(w)
+        return sidecar
+
+    def load_sidecar_weights(self, weights: dict[str, mx.array]) -> None:
+        max_extra = max(1, self.cfg.num_passes - 1)
+        we = self.workspace_entry
+        we.norm_a.weight = weights["workspace_entry.norm_a.weight"].astype(mx.float32)
+        we.norm_s.weight = weights["workspace_entry.norm_s.weight"].astype(mx.float32)
+        we.entry_a_t = weights["workspace_entry.entry_a_t"].astype(mx.bfloat16)
+        we.entry_b_t = weights["workspace_entry.entry_b_t"].astype(mx.bfloat16)
+
+        gs_list = []
+        gm_list = []
+        for p in range(1, max_extra + 1):
+            gs_list.append(weights[f"pass.{p}.workspace_entry.gs_tanh"].astype(mx.float32))
+            gm_key = f"pass.{p}.workspace_entry.gm_tanh"
+            if gm_key in weights:
+                gm_list.append(weights[gm_key].astype(mx.float32))
+            else:
+                gm_list.append(mx.tanh(weights[f"pass.{p}.workspace_entry.gm"].astype(mx.float32)))
+        we.gs_tanh = mx.stack(gs_list, axis=0)
+        we.gm_tanh = mx.stack(gm_list, axis=0)
+
+        for lid in self.cfg.mixer_layers:
+            m = self.mixers[f"l{lid}"]
+            m.norm.weight = weights[f"mixer.{lid}.norm.weight"].astype(mx.float32)
+            m.mix_a_t = weights[f"mixer.{lid}.mix_a_t"].astype(mx.bfloat16)
+            m.mix_b_t = weights[f"mixer.{lid}.mix_b_t"].astype(mx.bfloat16)
+            g_list = []
+            dk_list = []
+            for p in range(1, max_extra + 1):
+                g_key = f"pass.{p}.mixer.{lid}.gamma_tanh"
+                if g_key in weights:
+                    g_list.append(weights[g_key].astype(mx.float32))
+                else:
+                    g_list.append(
+                        mx.tanh(weights[f"pass.{p}.mixer.{lid}.gamma"].astype(mx.float32))
+                    )
+                dk_key = f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"
+                if dk_key in weights:
+                    dk_list.append(weights[dk_key].astype(mx.float32))
+                else:
+                    raw_dk = weights[f"pass.{p}.mixer.{lid}.one_plus_dkappa"].astype(mx.float32)
+                    dk_list.append(1.0 + mx.tanh(raw_dk - 1.0))
+            m.gamma_tanh = mx.stack(g_list, axis=0)
+            m.one_plus_dkappa_tanh = mx.stack(dk_list, axis=0)
+
+
+class AdaptiveDepthRouter(nn.Module):
+    """Lightweight RLVR-trainable router choosing reasoning depth `T in depths` from prelude state."""
+
+    def __init__(
+        self,
+        stream_dim: int = 8192,
+        hidden_dim: int = 64,
+        depths: Sequence[int] = (1, 2, 3),
+    ) -> None:
+        super().__init__()
+        self.depths = tuple(int(d) for d in depths)
+        self.norm = nn.RMSNorm(stream_dim, eps=RMS_EPS)
+        self.fc1 = nn.Linear(stream_dim, hidden_dim, bias=True)
+        self.fc2 = nn.Linear(hidden_dim, len(self.depths), bias=True)
+        # Initialize logits near-zero so initial depth distribution is uniform (high exploration)
+        self.fc2.weight = mx.zeros_like(self.fc2.weight)
+        self.fc2.bias = mx.zeros_like(self.fc2.bias)
+
+    def logits_from_anchor(self, anchor: mx.array) -> mx.array:
+        """Compute depth logits `[B, len(depths)]` from prelude `anchor` `[B, S, stream_dim]`."""
+        # Pool over last token of prompt/prelude (captures full causal context cleanly)
+        pooled = mx.stop_gradient(anchor[:, -1, :]).astype(mx.float32)
+        h = nn.silu(self.fc1(self.norm(pooled)))
+        return self.fc2(h)
+
+    def choose_depth(
+        self,
+        anchor: mx.array,
+        *,
+        greedy: bool = False,
+        temperature: float = 1.0,
+    ) -> tuple[int, float, list[float]]:
+        """Sample or argmax a depth `T` for a single episode (`B=1`)."""
+        logits = self.logits_from_anchor(anchor)[0]
+        scaled = logits / max(temperature, 1e-4)
+        log_probs = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+        probs = mx.exp(log_probs)
+        mx.eval(probs, log_probs)
+        probs_list = [float(x) for x in probs.tolist()]
+        if greedy:
+            idx = int(mx.argmax(logits).item())
+        else:
+            idx = int(mx.random.categorical(scaled).item())
+        return self.depths[idx], float(log_probs[idx].item()), probs_list
+
+    def depth_log_prob(self, anchor: mx.array, chosen_depth: int) -> mx.array:
+        """Differentiable scalar log-probability of `chosen_depth` for RLVR policy gradient."""
+        idx = self.depths.index(int(chosen_depth))
+        logits = self.logits_from_anchor(anchor)[0]
+        log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        return log_probs[idx]
+
+
+class LoopedQwen4InnerModel(nn.Module):
+    """Wraps `Qwen4ExpModel` to execute Prelude -> Core x T (with Open-Channel v4) -> Coda."""
+
+    def __init__(
+        self,
+        base_inner: Any,
+        sidecar: Qwen4LoopSidecar,
+        *,
+        num_passes: int = 3,
+        max_passes: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.base = base_inner
+        self.sidecar = sidecar
+        self.active_num_passes = int(num_passes)
+        self.max_passes = max(
+            int(sidecar.cfg.num_passes),
+            int(max_passes if max_passes is not None else num_passes),
+        )
+
+    def _run_core_pass(
+        self,
+        hidden_states: mx.array,
+        inputs: mx.array,
+        caches: list[Any],
+        fa_mask: Any,
+        ssm_mask: Any,
+        position_ids: Any,
+        *,
+        pass_idx: int,
+        m_prev: mx.array | None,
+    ) -> mx.array:
+        cfg = self.sidecar.cfg
+        mixer_set = set(cfg.mixer_layers)
+        for lid in range(cfg.core_start, cfg.core_end):
+            if pass_idx > 0 and lid in mixer_set and m_prev is not None:
+                hidden_states = self.sidecar.mixers[f"l{lid}"](hidden_states, m_prev, pass_idx)
+            layer = self.base.layers[lid]
+            cache_idx = (
+                lid
+                if pass_idx == 0
+                else len(self.base.layers) + (pass_idx - 1) * cfg.core_len + (lid - cfg.core_start)
+            )
+            layer_cache = caches[cache_idx] if cache_idx < len(caches) else None
+            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            hidden_states = layer(
+                hidden_states,
+                inputs,
+                mask=layer_mask,
+                cache=layer_cache,
+                position_ids=position_ids,
+            )
+        return hidden_states
+
+    def forward_prelude(
+        self,
+        inputs: mx.array,
+        cache: list[Any] | None = None,
+        position_ids: Any = None,
+    ) -> tuple[mx.array, Any, Any, list[Any]]:
+        import mlx_vlm.models.qwen4_exp.language as q4_lang
+
+        cfg = self.sidecar.cfg
+        total_caches = len(self.base.layers) + (self.max_passes - 1) * cfg.core_len
+        if cache is None:
+            cache = [None] * total_caches
+
+        hidden_states = self.base.embed_tokens(inputs)
+        hidden_states = mx.tile(hidden_states, (1, 1, self.base.args.hc_count))
+        fa_mask = q4_lang._create_qwen4_exp_attention_mask(hidden_states, cache[self.base.fa_idx])
+        ssm_mask = q4_lang._create_qwen3_5_ssm_mask(hidden_states, cache[self.base.ssm_idx])
+
+        for lid in range(0, cfg.core_start):
+            layer = self.base.layers[lid]
+            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            hidden_states = layer(
+                hidden_states,
+                inputs,
+                mask=layer_mask,
+                cache=cache[lid],
+                position_ids=position_ids,
+            )
+        return hidden_states, fa_mask, ssm_mask, cache
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        inputs_embeds: mx.array | None = None,
+        mask: mx.array | None = None,
+        cache: list[Any] | None = None,
+        position_ids: mx.array | None = None,
+        num_passes: int | None = None,
+        **kwargs: Any,
+    ) -> mx.array:
+        del inputs_embeds, mask, kwargs
+        import mlx_vlm.models.qwen4_exp.language as q4_lang
+
+        cfg = self.sidecar.cfg
+        passes = int(num_passes if num_passes is not None else self.active_num_passes)
+        passes = max(1, min(passes, self.max_passes))
+
+        total_caches = len(self.base.layers) + (self.max_passes - 1) * cfg.core_len
+        if cache is None:
+            cache = [None] * total_caches
+
+        # Handle batched prefill row-by-row (matching Qwen4ExpModel's singleton-invariant contract)
+        if inputs.shape[0] > 1 and inputs.shape[1] > 1 and cache[0] is not None:
+            from mlx_vlm.models.qwen4_exp.language import (
+                BatchQSAKVCache,
+                _extract_row_cache,
+                _restore_batch_padding_metadata,
+            )
+
+            row_outputs = []
+            row_caches: list[list[Any]] = [[] for _ in range(len(cache))]
+            batch_offsets = []
+            for entry in cache:
+                off = getattr(entry, "offset", None)
+                if isinstance(off, mx.array) and off.ndim > 0 and off.size >= inputs.shape[0]:
+                    batch_offsets.append(off[: inputs.shape[0]])
+                else:
+                    batch_offsets.append(None)
+
+            for row in range(inputs.shape[0]):
+                cur_cache = []
+                for entry in cache:
+                    if entry is None:
+                        cur_cache.append(None)
+                    elif isinstance(entry, BatchQSAKVCache):
+                        cur_cache.append(entry.extract(row))
+                    else:
+                        cur_cache.append(_extract_row_cache(entry, row))
+                row_out = self(
+                    inputs[row : row + 1],
+                    cache=cur_cache,
+                    position_ids=position_ids,
+                    num_passes=passes,
+                )
+                row_outputs.append(row_out)
+                for idx, entry in enumerate(cur_cache):
+                    row_caches[idx].append(entry)
+
+            for idx, entries in enumerate(row_caches):
+                if cache[idx] is not None and hasattr(cache[idx].__class__, "merge"):
+                    cache[idx] = _restore_batch_padding_metadata(
+                        cache[idx].__class__.merge(entries),
+                        batch_offsets[idx],
+                        inputs.shape[1],
+                    )
+            return mx.concatenate(row_outputs, axis=0)
+
+        anchor, fa_mask, ssm_mask, cache = self.forward_prelude(
+            inputs, cache=cache, position_ids=position_ids
+        )
+
+        # Pass 0: standard core L12..27
+        hidden_states = self._run_core_pass(
+            anchor,
+            inputs,
+            cache,
+            fa_mask,
+            ssm_mask,
+            position_ids,
+            pass_idx=0,
+            m_prev=None,
+        )
+        s_prev = hidden_states
+
+        # Extra passes p = 1..passes-1
+        for p in range(1, passes):
+            entry_h = self.sidecar.workspace_entry(anchor, s_prev, p)
+            hidden_states = self._run_core_pass(
+                entry_h,
+                inputs,
+                cache,
+                fa_mask,
+                ssm_mask,
+                position_ids,
+                pass_idx=p,
+                m_prev=s_prev,
+            )
+            s_prev = hidden_states
+
+        # Coda L28..39
+        for lid in range(cfg.core_end, len(self.base.layers)):
+            layer = self.base.layers[lid]
+            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            hidden_states = layer(
+                hidden_states,
+                inputs,
+                mask=layer_mask,
+                cache=cache[lid],
+                position_ids=position_ids,
+            )
+
+        return self.base.hyper_connection_mixer(hidden_states)
+
+
+class LoopedQwen4LanguageModel(nn.Module):
+    """Drop-in replacement for `model.language_model` with Looped Core & Adaptive Depth."""
+
+    def __init__(
+        self,
+        base_lm: Any,
+        sidecar: Qwen4LoopSidecar,
+        depth_router: AdaptiveDepthRouter | None = None,
+        *,
+        num_passes: int = 3,
+        max_passes: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.args = base_lm.args
+        self.model = LoopedQwen4InnerModel(
+            base_lm.model, sidecar, num_passes=num_passes, max_passes=max_passes
+        )
+        self.lm_head = getattr(base_lm, "lm_head", None)
+        self.depth_router = depth_router
+        self._base_lm = base_lm
+
+    @property
+    def active_num_passes(self) -> int:
+        return self.model.active_num_passes
+
+    @active_num_passes.setter
+    def active_num_passes(self, value: int) -> None:
+        self.model.active_num_passes = int(value)
+
+    def make_cache(self) -> list[Any]:
+        """Flat 72-slot MLX cache list: 40 base layers + (max_passes - 1) * 16 core layers."""
+        import mlx_vlm.models.qwen4_exp.language as q4_lang
+
+        base_caches = self._base_lm.make_cache()
+        cfg = self.model.sidecar.cfg
+        extra_caches: list[Any] = []
+        for _ in range(1, self.model.max_passes):
+            for lid in range(cfg.core_start, cfg.core_end):
+                layer = self.model.base.layers[lid]
+                if layer.is_linear:
+                    extra_caches.append(q4_lang.ArraysCache(size=4 if "ple" in layer else 2))
+                else:
+                    extra_caches.append(q4_lang.QSAKVCache())
+        return list(base_caches) + extra_caches
+
+    def predict_depth(
+        self,
+        prompt_ids: mx.array,
+        *,
+        greedy: bool = False,
+        temperature: float = 1.0,
+    ) -> tuple[int, float, list[float]]:
+        """Run prelude once to sample/select adaptive depth `T` for a prompt."""
+        if self.depth_router is None:
+            return self.active_num_passes, 0.0, []
+        prelude_cache = self.make_cache()
+        anchor, _, _, _ = self.model.forward_prelude(prompt_ids, cache=prelude_cache)
+        res = self.depth_router.choose_depth(anchor, greedy=greedy, temperature=temperature)
+        del prelude_cache, anchor
+        return res
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: list[Any] | None = None,
+        num_passes: int | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        from mlx_vlm.models.base import LanguageModelOutput
+
+        out = self.model(inputs, cache=cache, num_passes=num_passes, **kwargs)
+        if self.args.tie_word_embeddings:
+            logits = self.model.base.embed_tokens.as_linear(out)
+        else:
+            logits = self.lm_head(out)
+        return LanguageModelOutput(logits=logits)
+
+
+def load_looped_qwen4_35b(
+    model_path: str = "/Users/indenscale/.models/Qwen4-35B-A3B",
+    sidecar_path: str = "/Users/indenscale/.models/Looped-Qwen4-35B-A3B/mlx/default_t3",
+    *,
+    num_passes: int = 3,
+    max_passes: int | None = None,
+    adaptive_depth: bool = True,
+    train_mode: str = "sidecar",
+    offload_ngram: bool = True,
+    wired_limit_gb: int = 240,
+) -> tuple[Any, Any, dict[str, Any]]:
+    """Load Qwen4-35B-A3B wrapped with Open-Channel v4 Looped Sidecar & AdaptiveDepthRouter."""
+    model, tokenizer, config = load_qwen4_35b(
+        model_path,
+        offload_ngram=offload_ngram,
+        wired_limit_gb=wired_limit_gb,
+    )
+    sidecar = Qwen4LoopSidecar.from_dir(sidecar_path)
+    eff_max_passes = max(
+        sidecar.cfg.num_passes,
+        int(max_passes if max_passes is not None else num_passes),
+    )
+    depth_router = (
+        AdaptiveDepthRouter(
+            stream_dim=sidecar.cfg.stream_dim,
+            hidden_dim=64,
+            depths=tuple(range(1, eff_max_passes + 1)),
+        )
+        if adaptive_depth
+        else None
+    )
+    looped_lm = LoopedQwen4LanguageModel(
+        model.language_model,
+        sidecar,
+        depth_router=depth_router,
+        num_passes=num_passes,
+        max_passes=eff_max_passes,
+    )
+    model.language_model = looped_lm
+
+    if train_mode == "sidecar":
+        model.freeze()
+        looped_lm.model.sidecar.unfreeze()
+        if looped_lm.depth_router is not None:
+            looped_lm.depth_router.unfreeze()
+    elif train_mode == "full":
+        # Base language_model already unfrozen with PLE/indexer/vision frozen by load_qwen4_35b
+        looped_lm.model.sidecar.unfreeze()
+        if looped_lm.depth_router is not None:
+            looped_lm.depth_router.unfreeze()
+    else:
+        raise ValueError(f"Unsupported train_mode={train_mode!r}; expected 'sidecar' or 'full'")
+
+    mx.eval(looped_lm.model.sidecar.parameters())
+    if looped_lm.depth_router is not None:
+        mx.eval(looped_lm.depth_router.parameters())
+    mx.synchronize()
+    mx.clear_cache()
+    return model, tokenizer, config
+
+
+def _forward_looped_qwen4_backbone(
+    lang_model: LoopedQwen4LanguageModel,
+    full_ids: mx.array,
+    *,
+    num_passes: int,
+    gradient_checkpointing: bool,
+) -> tuple[mx.array, mx.array]:
+    """Run Looped Qwen4 backbone with layer-wise `mx.checkpoint`, returning `(hidden, anchor)`."""
+    import mlx_vlm.models.qwen4_exp.language as q4_lang
+
+    inner = lang_model.model
+    base = inner.base
+    sidecar = inner.sidecar
+    cfg = sidecar.cfg
+    passes = max(1, min(int(num_passes), inner.max_passes))
+
+    inputs = full_ids[None, :]
+    hidden_states = base.embed_tokens(inputs)
+    hidden_states = mx.tile(hidden_states, (1, 1, base.args.hc_count))
+    caches = lang_model.make_cache()
+    fa_mask = q4_lang._create_qwen4_exp_attention_mask(hidden_states, caches[base.fa_idx])
+    ssm_mask = q4_lang._create_qwen3_5_ssm_mask(hidden_states, caches[base.ssm_idx])
+
+    def _apply_layer(h_in: mx.array, layer: nn.Module) -> mx.array:
+        layer_mask = ssm_mask if layer.is_linear else fa_mask
+
+        def _fn(h: mx.array, ids_in: mx.array, _layer: nn.Module = layer, _mask: Any = layer_mask):
+            fresh_cache = (
+                q4_lang.ArraysCache(size=4 if "ple" in _layer else 2)
+                if _layer.is_linear
+                else q4_lang.QSAKVCache()
+            )
+            return _layer(
+                h, mx.stop_gradient(ids_in), mask=_mask, cache=fresh_cache, position_ids=None
+            )
+
+        if gradient_checkpointing:
+            return mx.checkpoint(_fn)(h_in, inputs)
+        return _fn(h_in, inputs)
+
+    # Prelude L0..11
+    for lid in range(0, cfg.core_start):
+        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+    anchor = hidden_states
+
+    # Pass 0: Core L12..27
+    for lid in range(cfg.core_start, cfg.core_end):
+        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+    s_prev = hidden_states
+
+    # Extra passes p = 1..passes-1
+    mixer_set = set(cfg.mixer_layers)
+    for p in range(1, passes):
+        hidden_states = sidecar.workspace_entry(anchor, s_prev, p)
+        m_prev = s_prev
+        for lid in range(cfg.core_start, cfg.core_end):
+            if lid in mixer_set:
+                hidden_states = sidecar.mixers[f"l{lid}"](hidden_states, m_prev, p)
+            hidden_states = _apply_layer(hidden_states, base.layers[lid])
+        s_prev = hidden_states
+
+    # Coda L28..39
+    for lid in range(cfg.core_end, len(base.layers)):
+        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+
+    return base.hyper_connection_mixer(hidden_states), anchor
+
+
+class LoopedQwen4Learner(Learner):
+    """RLVR learner for Looped-Qwen4-35B-A3B supporting sidecar/full training & Adaptive Depth."""
+
+    def __init__(
+        self,
+        model: Any,
+        optimizer: HybridMuonAdamW,
+        *,
+        depth_loss_weight: float = 0.5,
+        depth_entropy_coef: float = 0.02,
+    ) -> None:
+        self.model = model
+        self.optimizer = optimizer
+        self.depth_loss_weight = float(depth_loss_weight)
+        self.depth_entropy_coef = float(depth_entropy_coef)
+
+    def update(self, batch: RolloutBatch, config: TrainConfig, dist: DistContext) -> float:
+        loss, _ = self.update_with_metrics(batch, config, dist)
+        return loss
+
+    def update_with_metrics(
+        self,
+        batch: RolloutBatch,
+        config: TrainConfig,
+        dist: DistContext,
+    ) -> tuple[float, dict[str, float]]:
+        lm: LoopedQwen4LanguageModel = self.model.language_model
+        prepared: list[tuple[Trajectory, list[int], list[float], list[float] | None, int]] = []
+        for t in batch.trajectories:
+            if not t.completion_tokens or abs(t.advantage) < 1e-8:
+                continue
+            if config.rollout.mask_truncated and t.truncated:
+                continue
+            comp_t, old_lp_t, mask_t, trainable_n = slice_trajectory_for_training(
+                t, config.max_train_seq_len
+            )
+            if trainable_n > 0:
+                prepared.append((t, comp_t, old_lp_t, mask_t, trainable_n))
+
+        if not prepared:
+            return 0.0, {"active_trajs": 0.0, "grad_norm": 0.0}
+
+        total_active_tokens = sum(item[4] for item in prepared)
+        tied = bool(lm.args.tie_word_embeddings)
+        head_weight = lm.model.base.embed_tokens.weight if tied else lm.lm_head.weight
+        trainable_top = lm.trainable_parameters()
+        head_trainable = (
+            bool(trainable_top.get("model", {}).get("base", {}).get("embed_tokens"))
+            if tied
+            else bool(trainable_top.get("lm_head"))
+        )
+
+        def _backbone_proxy_loss(
+            lang_model: LoopedQwen4LanguageModel,
+            full_ids: mx.array,
+            prompt_len: int,
+            comp_len: int,
+            grad_h: mx.array,
+            num_passes: int,
+            chosen_depth: int,
+            advantage: float,
+            traj_weight: float,
+        ) -> mx.array:
+            hidden, anchor = _forward_looped_qwen4_backbone(
+                lang_model,
+                full_ids,
+                num_passes=num_passes,
+                gradient_checkpointing=config.gradient_checkpointing,
+            )
+            comp_hidden = hidden[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
+            token_proxy = mx.sum(
+                comp_hidden.astype(mx.float32) * mx.stop_gradient(grad_h.astype(mx.float32))
+            )
+            if lang_model.depth_router is not None and self.depth_loss_weight > 0.0:
+                prompt_anchor = anchor[:, :prompt_len, :]
+                logits = lang_model.depth_router.logits_from_anchor(prompt_anchor)[0]
+                log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                probs = mx.exp(log_probs)
+                entropy = -mx.sum(probs * log_probs)
+                d_idx = lang_model.depth_router.depths.index(int(chosen_depth))
+                depth_pg = -float(advantage) * log_probs[d_idx]
+                depth_loss = (
+                    self.depth_loss_weight * float(traj_weight) * (depth_pg - self.depth_entropy_coef * entropy)
+                )
+                return token_proxy + depth_loss
+            return token_proxy
+
+        backbone_vg = nn.value_and_grad(lm, _backbone_proxy_loss)
+
+        acc_grads: Any = None
+        acc_head_grad: mx.array | None = None
+        total_loss = 0.0
+        sum_clip = 0.0
+        sum_kl = 0.0
+        sum_ratio = 0.0
+        sum_depth = 0.0
+
+        with _differentiable_qwen4(lm.model.base):
+            for traj, comp_tokens, old_lp_list, mask_list, trainable_n in prepared:
+                prompt_len = len(traj.prompt_tokens)
+                comp_len = len(comp_tokens)
+                full_seq = traj.prompt_tokens + comp_tokens[:-1]
+                full_ids = mx.array(full_seq, dtype=mx.int32)
+                comp_ids = mx.array(comp_tokens, dtype=mx.int32)
+                old_lps = mx.array(old_lp_list, dtype=mx.float32)
+                mask_arr = (
+                    mx.array(mask_list, dtype=mx.float32) if mask_list is not None else None
+                )
+                chosen_depth = int(traj.metadata.get("chosen_depth", lm.active_num_passes))
+                sum_depth += chosen_depth
+
+                traj_weight = (
+                    trainable_n / max(1, total_active_tokens)
+                    if config.loss_reduction == "token"
+                    else 1.0 / len(prepared)
+                )
+
+                # Stage 1: Detached forward -> O(chunk * V) head backward
+                fwd_cache = lm.make_cache()
+                hidden_det = mx.stop_gradient(
+                    lm.model(full_ids[None, :], cache=fwd_cache, num_passes=chosen_depth)
+                )
+                comp_h_det = hidden_det[0, prompt_len - 1 : prompt_len - 1 + comp_len, :]
+                mx.eval(comp_h_det)
+                del hidden_det, fwd_cache
+
+                loss_val, grad_h, grad_w, m_t = chunked_rlvr_head_backward(
+                    comp_h_det,
+                    head_weight,
+                    comp_ids,
+                    old_lps,
+                    traj.advantage,
+                    loss_mask=mask_arr,
+                    chunk_size=config.logprob_chunk_size,
+                    clip_low=config.clip_low,
+                    clip_high=config.clip_high,
+                    tis_max_ratio=config.tis_max_ratio,
+                    mis_ratio_min=config.mis_ratio_min,
+                    mis_ratio_max=config.mis_ratio_max,
+                    mis_seq_ratio_max=config.mis_seq_ratio_max,
+                    loss_scale=traj_weight,
+                    compute_weight_grad=head_trainable,
+                )
+                del comp_h_det
+
+                if m_t["seq_mis_rejected"] < 0.5:
+                    if head_trainable and grad_w is not None:
+                        acc_head_grad = grad_w if acc_head_grad is None else acc_head_grad + grad_w
+                        mx.eval(acc_head_grad)
+                        del grad_w
+
+                    _, grads = backbone_vg(
+                        lm,
+                        full_ids,
+                        prompt_len,
+                        comp_len,
+                        grad_h,
+                        chosen_depth,
+                        chosen_depth,
+                        traj.advantage,
+                        traj_weight,
+                    )
+                    if acc_grads is None:
+                        acc_grads = grads
+                    else:
+                        acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads)
+                    mx.eval(acc_grads)
+                    del grads
+                else:
+                    del grad_w
+                del grad_h
+                mx.clear_cache()
+
+                total_loss += loss_val
+                sum_clip += m_t["clip_frac"] * trainable_n
+                sum_kl += m_t["approx_kl"] * trainable_n
+                sum_ratio += m_t["ratio_mean"] * trainable_n
+
+        if acc_grads is None and acc_head_grad is None:
+            grad_norm = 0.0
+        else:
+            if head_trainable and acc_head_grad is not None and acc_grads is not None:
+                if tied:
+                    emb_g = acc_grads["model"]["base"]["embed_tokens"]["weight"]
+                    acc_grads["model"]["base"]["embed_tokens"]["weight"] = emb_g + acc_head_grad
+                else:
+                    acc_grads["lm_head"] = {"weight": acc_head_grad}
+
+            if dist.is_distributed:
+                acc_grads = tree_map(lambda g: dist.all_mean(g), acc_grads)
+
+            grad_norm = self.optimizer.update(lm, acc_grads)
+            del acc_grads, acc_head_grad
+            gc.collect()
+            mx.eval(lm.parameters())
+            mx.synchronize()
+            mx.clear_cache()
+
+        return total_loss, {
+            "active_trajs": float(len(prepared)),
+            "grad_norm": float(grad_norm),
+            "clip_frac": sum_clip / max(1, total_active_tokens),
+            "ratio_mean": sum_ratio / max(1, total_active_tokens),
+            "approx_kl": sum_kl / max(1, total_active_tokens),
+            "mean_depth": sum_depth / max(1, len(prepared)),
+        }
+
+    def get_weights(self) -> object:
+        return None

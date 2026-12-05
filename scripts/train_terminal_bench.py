@@ -82,6 +82,8 @@ def _build_config(args: argparse.Namespace) -> TrainConfig:
         cfg.env.task_ids = tuple(args.task_ids)
     if args.runtime is not None:
         cfg.env.runtime = args.runtime
+    if args.persistent_shell:
+        cfg.env.persistent_shell = True
     if args.checkpoint_dir is not None:
         cfg.checkpoint_dir = args.checkpoint_dir
     if args.checkpoint_every is not None:
@@ -123,6 +125,11 @@ def main() -> None:
     parser.add_argument("--max-concurrent-envs", type=int, default=None)
     parser.add_argument("--prefill-chunk-size", type=int, default=None)
     parser.add_argument("--no-kv-reuse", action="store_true")
+    parser.add_argument(
+        "--persistent-shell",
+        action="store_true",
+        help="Keep a stateful shell process across turns (preserves cd & env vars)",
+    )
     parser.add_argument("--dequantize-experts", action="store_true")
     parser.add_argument("--checkpoint-dir", default=None)
     parser.add_argument("--checkpoint-every", type=int, default=None)
