@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as mx_optim
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from metalrl.config import TrainConfig
 from metalrl.distributed import DistContext
@@ -360,6 +361,217 @@ class AdaptiveDepthRouter(nn.Module):
         return log_probs[idx]
 
 
+class PassLoRALinear(nn.Module):
+    """Per-pass low-rank adapter that is 100% bypassed on `pass_idx == 0` (`T=1`).
+
+    Guarantees bit-exact zero forgetting on Pass 0 while giving `L12..27` layers dedicated
+    weights for `pass_idx >= 1` (`T=2, 3, ...`) so recurrent states can be processed without
+    OOD collapse and loop gates can genuinely open.
+    """
+
+    def __init__(
+        self,
+        base_linear: nn.Module,
+        *,
+        rank: int = 16,
+        alpha: float = 32.0,
+        max_extra_passes: int = 2,
+    ) -> None:
+        super().__init__()
+        self.base = base_linear
+        self.base.freeze()
+        w = base_linear.weight
+        out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
+        self.rank = int(rank)
+        self.scale = float(alpha) / max(1, self.rank)
+        self.max_extra_passes = int(max_extra_passes)
+        self._active_pass_idx = 0
+        std = 1.0 / math.sqrt(in_dim)
+        self.lora_a = (
+            mx.random.normal((self.max_extra_passes, in_dim, self.rank), dtype=mx.float32) * std
+        )
+        self.lora_b = mx.zeros((self.max_extra_passes, self.rank, out_dim), dtype=mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        base_out = self.base(x)
+        if self._active_pass_idx <= 0:
+            return base_out
+        slot = min(self._active_pass_idx - 1, self.max_extra_passes - 1)
+        x_f = x.astype(mx.float32)
+        delta = (x_f @ self.lora_a[slot]) @ self.lora_b[slot]
+        return base_out + (delta * self.scale).astype(base_out.dtype)
+
+
+# Out-of-band registry mapping core decoder layers -> their wrapped PassLoRALinear modules.
+# Avoids registering duplicate child references inside MLX nn.Module parameter trees.
+_PASS_LORA_CACHE: weakref.WeakKeyDictionary[nn.Module, tuple[PassLoRALinear, ...]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _set_layer_pass_idx(layer: nn.Module, pass_idx: int) -> None:
+    mods = _PASS_LORA_CACHE.get(layer)
+    if mods:
+        for m in mods:
+            m._active_pass_idx = pass_idx
+
+
+def attach_pass_lora_to_core(
+    base_inner: Any,
+    cfg: LoopAdapterConfig,
+    *,
+    rank: int = 16,
+    alpha: float = 32.0,
+    max_extra_passes: int = 2,
+) -> tuple[int, int]:
+    """Wrap core `L12..27` attention, shared-expert, and MoE-router projections with `PassLoRALinear`."""
+    wrapped_count = 0
+    total_params = 0
+    for lid in range(cfg.core_start, cfg.core_end):
+        layer = base_inner.layers[lid]
+        layer_mods: list[PassLoRALinear] = []
+
+        def _wrap(parent: Any, attr: str) -> None:
+            nonlocal wrapped_count, total_params
+            if parent is None or not hasattr(parent, attr):
+                return
+            orig = getattr(parent, attr)
+            if isinstance(orig, PassLoRALinear):
+                layer_mods.append(orig)
+                return
+            if not hasattr(orig, "weight") or getattr(orig, "weight", None) is None:
+                return
+            pl = PassLoRALinear(
+                orig, rank=rank, alpha=alpha, max_extra_passes=max_extra_passes
+            )
+            setattr(parent, attr, pl)
+            layer_mods.append(pl)
+            wrapped_count += 1
+            total_params += pl.lora_a.size + pl.lora_b.size
+
+        if getattr(layer, "is_linear", False):
+            lin = getattr(layer, "linear_attn", None)
+            for attr in ("in_proj_qkv", "in_proj_z", "out_proj"):
+                _wrap(lin, attr)
+        else:
+            attn = getattr(layer, "self_attn", None)
+            for attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                _wrap(attn, attr)
+
+        mlp = getattr(layer, "mlp", None)
+        _wrap(mlp, "gate")  # 256-expert MoE router: enables per-pass expert specialization
+        shared = getattr(mlp, "shared_expert", None)
+        for attr in ("gate_proj", "up_proj", "down_proj"):
+            _wrap(shared, attr)
+
+        if layer_mods:
+            _PASS_LORA_CACHE[layer] = tuple(layer_mods)
+
+    return wrapped_count, total_params
+
+
+def unlock_sidecar_gates(
+    sidecar: Qwen4LoopSidecar,
+    *,
+    gs_scale: float = 12.0,
+    gamma_scale: float = 20.0,
+    max_abs: float = 0.85,
+) -> dict[str, float]:
+    """Scale near-closed (~1.5% / ~0.1%) sidecar gates so Pass >= 1 receives real recurrent signal."""
+    if gs_scale > 1.0:
+        sidecar.workspace_entry.gs_tanh = mx.clip(
+            sidecar.workspace_entry.gs_tanh.astype(mx.float32) * float(gs_scale),
+            -max_abs,
+            max_abs,
+        )
+    if gamma_scale > 1.0:
+        for mixer in sidecar.mixers.values():
+            mixer.gamma_tanh = mx.clip(
+                mixer.gamma_tanh.astype(mx.float32) * float(gamma_scale),
+                -max_abs,
+                max_abs,
+            )
+    mx.eval(sidecar.parameters())
+    return {
+        "gs_abs_mean": float(mx.mean(mx.abs(sidecar.workspace_entry.gs_tanh)).item()),
+        "gamma_abs_mean": float(
+            sum(float(mx.mean(mx.abs(m.gamma_tanh)).item()) for m in sidecar.mixers.values())
+            / max(1, len(sidecar.mixers))
+        ),
+    }
+
+
+def sidecar_gate_stats(lm: LoopedQwen4LanguageModel) -> dict[str, float]:
+    """Return live gate opening magnitudes & Pass-LoRA norms for audit telemetry."""
+    sc = lm.model.sidecar
+    gs_mean = float(mx.mean(mx.abs(sc.workspace_entry.gs_tanh.astype(mx.float32))).item())
+    gm_mean = float(mx.mean(mx.abs(sc.workspace_entry.gm_tanh.astype(mx.float32))).item())
+    gamma_mean = sum(
+        float(mx.mean(mx.abs(m.gamma_tanh.astype(mx.float32))).item()) for m in sc.mixers.values()
+    ) / max(1, len(sc.mixers))
+    lora_b_sq = 0.0
+    lora_b_cnt = 0
+    for lid in range(sc.cfg.core_start, sc.cfg.core_end):
+        mods = _PASS_LORA_CACHE.get(lm.model.base.layers[lid])
+        if mods:
+            for m in mods:
+                lora_b_sq += float(mx.sum(m.lora_b.astype(mx.float32) ** 2).item())
+                lora_b_cnt += m.lora_b.size
+    return {
+        "gs_abs_mean": round(gs_mean, 5),
+        "gm_abs_mean": round(gm_mean, 5),
+        "gamma_abs_mean": round(gamma_mean, 5),
+        "straight_through_pct": round((1.0 - gs_mean) * 100.0, 2),
+        "pass_lora_b_rms": round((lora_b_sq / max(1, lora_b_cnt)) ** 0.5, 6),
+    }
+
+
+def save_loop_checkpoint(lm: LoopedQwen4LanguageModel, path: str | Path) -> Path:
+    """Save compact safetensors checkpoint containing Sidecar, DepthRouter, and any PassLoRA weights."""
+    save_dict: dict[str, mx.array] = {}
+    for k, v in tree_flatten(lm.model.sidecar.parameters()):
+        save_dict[f"sidecar.{k}"] = v
+    if lm.depth_router is not None:
+        for k, v in tree_flatten(lm.depth_router.parameters()):
+            save_dict[f"depth_router.{k}"] = v
+    cfg = lm.model.sidecar.cfg
+    for lid in range(cfg.core_start, cfg.core_end):
+        layer = lm.model.base.layers[lid]
+        for name, mod in layer.named_modules():
+            if isinstance(mod, PassLoRALinear):
+                save_dict[f"pass_lora.l{lid}.{name}.lora_a"] = mod.lora_a
+                save_dict[f"pass_lora.l{lid}.{name}.lora_b"] = mod.lora_b
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mx.save_safetensors(str(out_path), save_dict)
+    return out_path
+
+
+def load_loop_checkpoint(lm: LoopedQwen4LanguageModel, path: str | Path) -> None:
+    """Load Sidecar, DepthRouter, and PassLoRA weights saved by `save_loop_checkpoint`."""
+    loaded = mx.load(str(path))
+    sc_items = [(k[len("sidecar.") :], v) for k, v in loaded.items() if k.startswith("sidecar.")]
+    dr_items = [
+        (k[len("depth_router.") :], v) for k, v in loaded.items() if k.startswith("depth_router.")
+    ]
+    if sc_items:
+        lm.model.sidecar.update(tree_unflatten(sc_items))
+    if dr_items and lm.depth_router is not None:
+        lm.depth_router.update(tree_unflatten(dr_items))
+    cfg = lm.model.sidecar.cfg
+    for lid in range(cfg.core_start, cfg.core_end):
+        layer = lm.model.base.layers[lid]
+        for name, mod in layer.named_modules():
+            if isinstance(mod, PassLoRALinear):
+                ka = f"pass_lora.l{lid}.{name}.lora_a"
+                kb = f"pass_lora.l{lid}.{name}.lora_b"
+                if ka in loaded:
+                    mod.lora_a = loaded[ka]
+                if kb in loaded:
+                    mod.lora_b = loaded[kb]
+    mx.eval(lm.trainable_parameters())
+
+
 class LoopedQwen4InnerModel(nn.Module):
     """Wraps `Qwen4ExpModel` to execute Prelude -> Core x T (with Open-Channel v4) -> Coda."""
 
@@ -398,6 +610,7 @@ class LoopedQwen4InnerModel(nn.Module):
             if pass_idx > 0 and lid in mixer_set and m_prev is not None:
                 hidden_states = self.sidecar.mixers[f"l{lid}"](hidden_states, m_prev, pass_idx)
             layer = self.base.layers[lid]
+            _set_layer_pass_idx(layer, pass_idx)
             cache_idx = (
                 lid
                 if pass_idx == 0
@@ -644,6 +857,10 @@ def load_looped_qwen4_35b(
     max_passes: int | None = None,
     adaptive_depth: bool = True,
     train_mode: str = "sidecar",
+    lora_rank: int = 16,
+    lora_alpha: float = 32.0,
+    gate_init_scale: float = 1.0,
+    mixer_gate_init_scale: float = 1.0,
     offload_ngram: bool = True,
     wired_limit_gb: int = 240,
 ) -> tuple[Any, Any, dict[str, Any]]:
@@ -658,6 +875,10 @@ def load_looped_qwen4_35b(
         sidecar.cfg.num_passes,
         int(max_passes if max_passes is not None else num_passes),
     )
+    if gate_init_scale > 1.0 or mixer_gate_init_scale > 1.0:
+        unlock_sidecar_gates(
+            sidecar, gs_scale=gate_init_scale, gamma_scale=mixer_gate_init_scale
+        )
     depth_router = (
         AdaptiveDepthRouter(
             stream_dim=sidecar.cfg.stream_dim,
@@ -681,17 +902,29 @@ def load_looped_qwen4_35b(
         looped_lm.model.sidecar.unfreeze()
         if looped_lm.depth_router is not None:
             looped_lm.depth_router.unfreeze()
+    elif train_mode == "pass_lora":
+        model.freeze()
+        attach_pass_lora_to_core(
+            looped_lm.model.base,
+            sidecar.cfg,
+            rank=lora_rank,
+            alpha=lora_alpha,
+            max_extra_passes=max(1, eff_max_passes - 1),
+        )
+        looped_lm.model.sidecar.unfreeze()
+        if looped_lm.depth_router is not None:
+            looped_lm.depth_router.unfreeze()
     elif train_mode == "full":
         # Base language_model already unfrozen with PLE/indexer/vision frozen by load_qwen4_35b
         looped_lm.model.sidecar.unfreeze()
         if looped_lm.depth_router is not None:
             looped_lm.depth_router.unfreeze()
     else:
-        raise ValueError(f"Unsupported train_mode={train_mode!r}; expected 'sidecar' or 'full'")
+        raise ValueError(
+            f"Unsupported train_mode={train_mode!r}; expected 'sidecar', 'pass_lora', or 'full'"
+        )
 
-    mx.eval(looped_lm.model.sidecar.parameters())
-    if looped_lm.depth_router is not None:
-        mx.eval(looped_lm.depth_router.parameters())
+    mx.eval(looped_lm.trainable_parameters())
     mx.synchronize()
     mx.clear_cache()
     return model, tokenizer, config
@@ -720,10 +953,18 @@ def _forward_looped_qwen4_backbone(
     fa_mask = q4_lang._create_qwen4_exp_attention_mask(hidden_states, caches[base.fa_idx])
     ssm_mask = q4_lang._create_qwen3_5_ssm_mask(hidden_states, caches[base.ssm_idx])
 
-    def _apply_layer(h_in: mx.array, layer: nn.Module) -> mx.array:
+    def _apply_layer(h_in: mx.array, layer: nn.Module, *, pass_idx: int = 0) -> mx.array:
         layer_mask = ssm_mask if layer.is_linear else fa_mask
 
-        def _fn(h: mx.array, ids_in: mx.array, _layer: nn.Module = layer, _mask: Any = layer_mask):
+        def _fn(
+            h: mx.array,
+            ids_in: mx.array,
+            _layer: nn.Module = layer,
+            _mask: Any = layer_mask,
+            _pass_idx: int = pass_idx,
+        ):
+            # Set pass_idx INSIDE checkpoint closure so backward recomputation uses exact pass slot!
+            _set_layer_pass_idx(_layer, _pass_idx)
             fresh_cache = (
                 q4_lang.ArraysCache(size=4 if "ple" in _layer else 2)
                 if _layer.is_linear
@@ -739,15 +980,15 @@ def _forward_looped_qwen4_backbone(
 
     # Prelude L0..11
     for lid in range(0, cfg.core_start):
-        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+        hidden_states = _apply_layer(hidden_states, base.layers[lid], pass_idx=0)
     anchor = hidden_states
 
-    # Pass 0: Core L12..27
+    # Pass 0: Core L12..27 (PassLoRA strictly bypassed -> bit-exact Pass 0!)
     for lid in range(cfg.core_start, cfg.core_end):
-        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+        hidden_states = _apply_layer(hidden_states, base.layers[lid], pass_idx=0)
     s_prev = hidden_states
 
-    # Extra passes p = 1..passes-1
+    # Extra passes p = 1..passes-1 (PassLoRA active on slot p - 1!)
     mixer_set = set(cfg.mixer_layers)
     for p in range(1, passes):
         hidden_states = sidecar.workspace_entry(anchor, s_prev, p)
@@ -755,12 +996,12 @@ def _forward_looped_qwen4_backbone(
         for lid in range(cfg.core_start, cfg.core_end):
             if lid in mixer_set:
                 hidden_states = sidecar.mixers[f"l{lid}"](hidden_states, m_prev, p)
-            hidden_states = _apply_layer(hidden_states, base.layers[lid])
+            hidden_states = _apply_layer(hidden_states, base.layers[lid], pass_idx=p)
         s_prev = hidden_states
 
     # Coda L28..39
     for lid in range(cfg.core_end, len(base.layers)):
-        hidden_states = _apply_layer(hidden_states, base.layers[lid])
+        hidden_states = _apply_layer(hidden_states, base.layers[lid], pass_idx=0)
 
     return base.hyper_connection_mixer(hidden_states), anchor
 
@@ -975,7 +1216,7 @@ class LoopedQwen4Learner(Learner):
                 sidecar_grad_norm = float(self.optimizer.update(lm, acc_grads))
             del acc_grads, acc_head_grad
             gc.collect()
-            mx.eval(lm.model.sidecar.parameters())
+            mx.eval(lm.trainable_parameters())
             mx.synchronize()
             mx.clear_cache()
 

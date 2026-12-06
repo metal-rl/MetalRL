@@ -10,6 +10,7 @@ import mlx.nn as nn
 from metalrl.models.qwen4_loop import (
     AdaptiveDepthRouter,
     LoopAdapterConfig,
+    PassLoRALinear,
     Qwen4CrossPassMixer,
     Qwen4LoopSidecar,
     Qwen4WorkspaceEntry,
@@ -91,3 +92,46 @@ def test_load_real_mlx_sidecar_if_present() -> None:
     assert sidecar.workspace_entry.gs_tanh.shape == (2, 4, 2048)
     assert sidecar.mixers["l15"].mix_a_t.shape == (8192, 128)
     assert sidecar.mixers["l27"].gamma_tanh.shape == (2, 4, 2048)
+
+
+def test_pass_lora_linear_bit_exact_pass0_and_slot_isolated_grad() -> None:
+    base = nn.Linear(32, 16, bias=False)
+    pl = PassLoRALinear(base, rank=4, alpha=8.0, max_extra_passes=2)
+    x = mx.random.normal((2, 5, 32)).astype(mx.bfloat16)
+
+    # Zero-init B -> identity even on pass 1
+    pl._active_pass_idx = 1
+    y_init = pl(x)
+    y_base = base(x)
+    mx.eval(y_init, y_base)
+    assert float(mx.max(mx.abs(y_init - y_base)).item()) < 1e-5
+
+    # Perturb lora_b for pass 1 & pass 2 differently
+    pl.lora_b = mx.random.normal(pl.lora_b.shape, dtype=mx.float32) * 0.2
+    mx.eval(pl.lora_b)
+
+    # Pass 0 MUST stay 100% bit-exact to frozen base!
+    pl._active_pass_idx = 0
+    y_p0 = pl(x)
+    mx.eval(y_p0)
+    assert float(mx.max(mx.abs(y_p0 - y_base)).item()) == 0.0
+
+    # Pass 1 and Pass 2 MUST differ from base and from each other
+    pl._active_pass_idx = 1
+    y_p1 = pl(x)
+    pl._active_pass_idx = 2
+    y_p2 = pl(x)
+    mx.eval(y_p1, y_p2)
+    assert float(mx.max(mx.abs(y_p1 - y_base)).item()) > 1e-3
+    assert float(mx.max(mx.abs(y_p2 - y_p1)).item()) > 1e-3
+
+    # Gradients flow ONLY into active pass slot (pass 2 -> slot 1), NOT base or slot 0
+    def loss_p2(m: PassLoRALinear) -> mx.array:
+        m._active_pass_idx = 2
+        return mx.mean(m(x).astype(mx.float32) ** 2)
+
+    _, grads = nn.value_and_grad(pl, loss_p2)(pl)
+    mx.eval(grads)
+    assert not grads.get("base")
+    assert float(mx.abs(grads["lora_b"][0]).sum().item()) == 0.0
+    assert float(mx.abs(grads["lora_b"][1]).sum().item()) > 0.0
