@@ -402,15 +402,14 @@ class PassLoRALinear(nn.Module):
         return base_out + (delta * self.scale).astype(base_out.dtype)
 
 
-# Out-of-band registry mapping core decoder layers -> their wrapped PassLoRALinear modules.
-# Avoids registering duplicate child references inside MLX nn.Module parameter trees.
-_PASS_LORA_CACHE: weakref.WeakKeyDictionary[nn.Module, tuple[PassLoRALinear, ...]] = (
-    weakref.WeakKeyDictionary()
-)
+# Out-of-band registry mapping id(core_decoder_layer) -> wrapped PassLoRALinear modules.
+# Avoids registering duplicate child references inside MLX nn.Module parameter trees
+# (nn.Module inherits from dict in MLX and is unhashable).
+_PASS_LORA_CACHE: dict[int, tuple[PassLoRALinear, ...]] = {}
 
 
 def _set_layer_pass_idx(layer: nn.Module, pass_idx: int) -> None:
-    mods = _PASS_LORA_CACHE.get(layer)
+    mods = _PASS_LORA_CACHE.get(id(layer))
     if mods:
         for m in mods:
             m._active_pass_idx = pass_idx
@@ -465,7 +464,7 @@ def attach_pass_lora_to_core(
             _wrap(shared, attr)
 
         if layer_mods:
-            _PASS_LORA_CACHE[layer] = tuple(layer_mods)
+            _PASS_LORA_CACHE[id(layer)] = tuple(layer_mods)
 
     return wrapped_count, total_params
 
@@ -512,7 +511,7 @@ def sidecar_gate_stats(lm: LoopedQwen4LanguageModel) -> dict[str, float]:
     lora_b_sq = 0.0
     lora_b_cnt = 0
     for lid in range(sc.cfg.core_start, sc.cfg.core_end):
-        mods = _PASS_LORA_CACHE.get(lm.model.base.layers[lid])
+        mods = _PASS_LORA_CACHE.get(id(lm.model.base.layers[lid]))
         if mods:
             for m in mods:
                 lora_b_sq += float(mx.sum(m.lora_b.astype(mx.float32) ** 2).item())
