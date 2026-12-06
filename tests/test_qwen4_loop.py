@@ -135,3 +135,16 @@ def test_pass_lora_linear_bit_exact_pass0_and_slot_isolated_grad() -> None:
     assert not grads.get("base")
     assert float(mx.abs(grads["lora_b"][0]).sum().item()) == 0.0
     assert float(mx.abs(grads["lora_b"][1]).sum().item()) > 0.0
+
+    # Verify gradients survive nn.utils.checkpoint (mx.checkpoint alone drops closure params!)
+    def ckpt_loss(m: PassLoRALinear) -> mx.array:
+        def _fn(h: mx.array) -> mx.array:
+            m._active_pass_idx = 2
+            return m(h)
+
+        return mx.mean(nn.utils.checkpoint(m, _fn)(x).astype(mx.float32) ** 2)
+
+    _, ckpt_grads = nn.value_and_grad(pl, ckpt_loss)(pl)
+    mx.eval(ckpt_grads)
+    assert float(mx.abs(ckpt_grads["lora_b"][0]).sum().item()) == 0.0
+    assert float(mx.abs(ckpt_grads["lora_b"][1]).sum().item()) > 0.0

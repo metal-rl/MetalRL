@@ -478,7 +478,10 @@ def _forward_qwen4_backbone(
                 h_in, mx.stop_gradient(ids_in), mask=_mask, cache=fresh_cache, position_ids=None
             )
 
-        hidden_states = mx.checkpoint(_run_layer)(hidden_states, inputs)
+        if layer.trainable_parameters():
+            hidden_states = nn.utils.checkpoint(layer, _run_layer)(hidden_states, inputs)
+        else:
+            hidden_states = mx.checkpoint(_run_layer)(hidden_states, inputs)
 
     return inner.hyper_connection_mixer(hidden_states)
 

@@ -974,6 +974,8 @@ def _forward_looped_qwen4_backbone(
             )
 
         if gradient_checkpointing:
+            if layer.trainable_parameters():
+                return nn.utils.checkpoint(layer, _fn)(h_in, inputs)
             return mx.checkpoint(_fn)(h_in, inputs)
         return _fn(h_in, inputs)
 
